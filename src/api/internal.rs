@@ -344,11 +344,20 @@ impl<T: Pixel> ContextInner<T> {
       let EncoderConfig { width, height, chroma_sampling, .. } = *self.config;
       let planes =
         if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
-      // Try to add padding
-      if let Some(ref mut frame) = Arc::get_mut(frame) {
-        for plane in frame.planes[..planes].iter_mut() {
+      // Pad in place when uniquely owned; otherwise clone only if unpadded.
+      if let Some(ref mut owned) = Arc::get_mut(frame) {
+        for plane in owned.planes[..planes].iter_mut() {
           plane.pad(width, height);
         }
+      } else if frame.planes[..planes]
+        .iter()
+        .any(|plane| !plane.probe_padding(width, height))
+      {
+        let mut owned = (**frame).clone();
+        for plane in owned.planes[..planes].iter_mut() {
+          plane.pad(width, height);
+        }
+        *frame = Arc::new(owned);
       }
       // Enforce that padding is added
       for (p, plane) in frame.planes[..planes].iter().enumerate() {
