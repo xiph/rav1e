@@ -2379,3 +2379,48 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[test]
+fn send_frame_pads_shared_arc_frame() {
+  let mut ctx = setup_encoder::<u8>(
+    70,
+    50,
+    10,
+    100,
+    8,
+    ChromaSampling::Cs420,
+    15,
+    15,
+    0,
+    true,
+    0,
+    true,
+    1,
+    None,
+  );
+
+  let mut frame = ctx.new_frame();
+  let luma = vec![200u8; 70 * 50];
+  let chroma = vec![200u8; 35 * 25];
+  frame.planes[0].copy_from_raw_u8(&luma, 70, 1);
+  frame.planes[1].copy_from_raw_u8(&chroma, 35, 1);
+  frame.planes[2].copy_from_raw_u8(&chroma, 35, 1);
+  let shared = Arc::new(frame);
+
+  // Passing a shared Arc (strong_count == 2) without pre-padding must not panic.
+  ctx.send_frame(Arc::clone(&shared)).unwrap();
+  // Original caller handle remains intact and can be re-sent safely.
+  ctx.send_frame(Arc::clone(&shared)).unwrap();
+  ctx.flush();
+
+  let mut packets = 0;
+  loop {
+    match ctx.receive_packet() {
+      Ok(_) => packets += 1,
+      Err(EncoderStatus::Encoded) => {}
+      Err(EncoderStatus::LimitReached) => break,
+      Err(other) => panic!("unexpected encoder status: {other:?}"),
+    }
+  }
+  assert_eq!(packets, 2);
+}
