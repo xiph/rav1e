@@ -732,7 +732,7 @@ unsafe fn option_match(
         _ => {
           let (major, minor) =
             scan_fmt!(value, "{}.{}", u8, u8).map_err(|_| ())?;
-          if major > 7 || minor > 3 {
+          if major < 2 || major > 7 || minor > 3 {
             return Err(());
           }
           Some(((major - 2) << 2) + minor)
@@ -1521,8 +1521,14 @@ mod test {
     unsafe {
       let rac = rav1e_config_default();
       let l = CString::new("level").unwrap();
-      let lo = CString::new("8.3").unwrap();
-      assert_eq!(rav1e_config_parse(rac, l.as_ptr(), lo.as_ptr()), -1);
+      for level in &["0.0", "1.0", "1.3", "8.3"] {
+        let value = CString::new(*level).unwrap();
+        assert_eq!(
+          rav1e_config_parse(rac, l.as_ptr(), value.as_ptr()),
+          -1,
+          "level {level} should be rejected"
+        );
+      }
       rav1e_config_unref(rac);
     }
   }

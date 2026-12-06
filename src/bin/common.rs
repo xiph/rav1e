@@ -562,7 +562,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
       _ => {
         let (major, minor) = scan_fmt!(level_str, "{}.{}", u8, u8)
           .expect("Could not parse AV1 level");
-        if major > 7 || minor > 3 {
+        if major < 2 || major > 7 || minor > 3 {
           panic!("Invalid AV1 level")
         }
         Some(((major - 2) << 2) + minor)
