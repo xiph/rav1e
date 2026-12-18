@@ -33,7 +33,7 @@ mod binary {
 
   #[cfg(not(windows))]
   fn get_rav1e_command(high_bitdepth: bool) -> Command {
-    let mut cmd = Command::cargo_bin("rav1e").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rav1e"));
     if high_bitdepth {
       cmd.arg("--high-bitdepth");
     }
@@ -44,7 +44,7 @@ mod binary {
   #[cfg(windows)]
   // `env_clear` doesn't work on Windows: https://github.com/rust-lang/rust/issues/31259
   fn get_rav1e_command(high_bitdepth: bool) -> Command {
-    let mut cmd = Command::cargo_bin("rav1e").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rav1e"));
     if high_bitdepth {
       cmd.arg("--high-bitdepth");
     }
