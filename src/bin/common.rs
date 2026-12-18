@@ -512,6 +512,21 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   })
 }
 
+fn parse_content_light(value: &str) -> Result<Option<ContentLight>, CliError> {
+  let invalid =
+    || CliError::new("Expected --content-light CLL,FALL (0..65535)");
+  let value = value.trim();
+  let pair =
+    value.strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or(value);
+  let (cll, fall) = pair.split_once(',').ok_or_else(invalid)?;
+  let cll = cll.trim().parse::<u16>().map_err(|_| invalid())?;
+  let fall = fall.trim().parse::<u16>().map_err(|_| invalid())?;
+  Ok((cll != 0 || fall != 0).then_some(ContentLight {
+    max_content_light_level: cll,
+    max_frame_average_light_level: fall,
+  }))
+}
+
 fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   let maybe_quantizer = matches.quantizer;
   let maybe_bitrate = matches.bitrate;
@@ -657,19 +672,10 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
     }
   });
 
-  cfg.content_light =
-    matches.content_light.as_ref().and_then(|content_light| {
-      let (cll, fall) = scan_fmt!(content_light, "{},{}", u16, u16)
-        .expect("Cannot parse the content light option");
-      if cll == 0 && fall == 0 {
-        None
-      } else {
-        Some(ContentLight {
-          max_content_light_level: cll,
-          max_frame_average_light_level: fall,
-        })
-      }
-    });
+  cfg.content_light = match matches.content_light.as_deref() {
+    Some(value) => parse_content_light(value)?,
+    None => None,
+  };
 
   cfg.still_picture = matches.still_picture;
 
@@ -718,4 +724,19 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   Ok(cfg)
+}
+
+#[test]
+fn content_light_formats() {
+  for value in ["0,0", "(0,0)"] {
+    assert!(parse_content_light(value).unwrap().is_none());
+  }
+  for value in ["65535,400", "(65535, 400)"] {
+    let light = parse_content_light(value).unwrap().unwrap();
+    assert_eq!(light.max_content_light_level, 65535);
+    assert_eq!(light.max_frame_average_light_level, 400);
+  }
+  for value in ["", "(1,2", "1,2)", "1", "1,2,3", "65536,0", "1,-1", "a,b"] {
+    assert!(parse_content_light(value).is_err(), "{value}");
+  }
 }
