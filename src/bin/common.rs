@@ -561,9 +561,9 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
       "unconstrained" => Some(31),
       _ => {
         let (major, minor) = scan_fmt!(level_str, "{}.{}", u8, u8)
-          .expect("Could not parse AV1 level");
-        if major > 7 || minor > 3 {
-          panic!("Invalid AV1 level")
+          .map_err(|_| CliError::new("Could not parse AV1 level"))?;
+        if !(2..=7).contains(&major) || minor > 3 {
+          return Err(CliError::new("Invalid AV1 level"));
         }
         Some(((major - 2) << 2) + minor)
       }
@@ -718,4 +718,27 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_av1_level() {
+    let parse = |level: &str| {
+      let options = CliOptions::try_parse_from([
+        "rav1e", "in.y4m", "-o", "out.ivf", "--level", level,
+      ])
+      .unwrap();
+      parse_config(&options).map(|cfg| cfg.level_idx)
+    };
+    for level in ["0.0", "1.0", "1.3", "2.4", "8.0", "bad"] {
+      assert!(parse(level).is_err(), "{level}");
+    }
+    assert_eq!(parse("2.0").unwrap(), Some(0));
+    assert_eq!(parse("7.3").unwrap(), Some(23));
+    assert_eq!(parse("auto").unwrap(), None);
+    assert_eq!(parse("unconstrained").unwrap(), Some(31));
+  }
 }
