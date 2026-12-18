@@ -87,12 +87,13 @@ impl IvfMuxer {
     path: P,
   ) -> Result<Box<dyn Muxer + Send>, CliError> {
     let ivf = IvfMuxer {
-      output: match path.as_ref().to_str() {
-        Some("-") => Box::new(std::io::stdout()),
-        _ => Box::new(
+      output: if path.as_ref().as_os_str() == "-" {
+        Box::new(std::io::stdout())
+      } else {
+        Box::new(
           File::create(path)
             .map_err(|e| e.context("Cannot open output file"))?,
-        ),
+        )
       },
     };
     Ok(Box::new(ivf))
