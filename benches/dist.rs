@@ -141,6 +141,48 @@ pub fn get_sad(c: &mut Criterion) {
   }
 }
 
+// Compare reuse of a single block with a raster scan of two 10-bit planes.
+// Keep region construction out of the measured loop in both cases.
+pub fn sad_locality(c: &mut Criterion) {
+  let mut rng = ChaCha20Rng::from_seed([0; 32]);
+  let cpu = CpuFeatureLevel::default();
+  let (width, height) = (640, 360);
+  let mut make_plane = || {
+    let mut plane = Plane::<u16>::new(width, height, 0, 0, 136, 136);
+    for value in plane.data_origin_mut() {
+      *value = rng.random_range(0..1024);
+    }
+    plane
+  };
+  let src = make_plane();
+  let dst = make_plane();
+  let mut group = c.benchmark_group("sad_locality_10bpc");
+  for size in [32, 64] {
+    for mode in ["raster", "repeat"] {
+      let mut blocks = Vec::new();
+      for y in (0..=height - size).step_by(size) {
+        for x in (0..=width - size).step_by(size) {
+          let area = Area::Rect {
+            x: if mode == "repeat" { 0 } else { x as isize },
+            y: if mode == "repeat" { 0 } else { y as isize },
+            width: size,
+            height: size,
+          };
+          blocks.push((src.region(area), dst.region(area)));
+        }
+      }
+      group.throughput(Throughput::Elements(blocks.len() as u64));
+      group.bench_function(BenchmarkId::new(mode, size), |b| {
+        b.iter(|| {
+          for (a, b) in &blocks {
+            black_box(dist::get_sad(a, b, size, size, 10, cpu));
+          }
+        });
+      });
+    }
+  }
+}
+
 fn bench_get_satd(b: &mut Bencher, &(bs, bit_depth): &(BlockSize, usize)) {
   if bit_depth <= 8 {
     run_dist_bench::<u8>(b, &(bs, bit_depth), dist::get_satd::<u8>)
