@@ -751,21 +751,30 @@ unsafe fn option_match(
 /// Available keys and values
 /// - `"width"`: width of the frame, default `640`
 /// - `"height"`: height of the frame, default `480`
-/// - `"speed"`: 0-10, default `6`
-/// - `"threads"`: maximum number of threads to be used, default auto
+/// - `"speed"`: 0-10, default `6`. Set this before overriding
+///   `"rdo_lookahead_frames"`, as changing the preset resets the lookahead.
+/// - `"threads"`: worker threads shared across parallel encoding tasks.
+///   The default (`0`) uses the global thread pool. A tile does not reserve
+///   a dedicated thread.
 /// - `"tune"`: `"psnr"` or `"psychovisual"`, default `"psychovisual"`
 /// - `"quantizer"`: 0-255, default `100`
-/// - `"tiles"`: total number of tiles desired (0 denotes auto), default `0`
-/// - `"tile_rows"`: number of tiles horizontally (must be a power of two, overridden by tiles if present), default `0`
-/// - `"tile_cols"`: number of tiles vertically (must be a power of two, overridden by tiles if present), default `0`
+/// - `"tiles"`: target tile count, subject to frame dimensions and AV1 limits.
+///   A nonzero value overrides `"tile_rows"` and `"tile_cols"`. Default `0`.
+/// - `"tile_rows"`: number of tiles vertically (power of two or `0` for auto), default `0`
+/// - `"tile_cols"`: number of tiles horizontally (power of two or `0` for auto), default `0`
 /// - `"min_quantizer"`: minimum allowed base quantizer to use in bitrate mode, default `0`
-/// - `"bitrate"`: target bitrate for the bitrate mode (required for two pass mode), default `0`
+/// - `"bitrate"`: target bitrate in bits per second (e.g. `200000` for 200 kb/s).
+///   The average target allows individual packets to vary in size.
+///   Default `0` disables bitrate mode. Two-pass encoding requires a bitrate.
 /// - `"key_frame_interval"`: maximum interval between two keyframes, default `240`
 /// - `"min_key_frame_interval"`: minimum interval between two keyframes, default `12`
 /// - `"switch_frame_interval"`: interval between switch frames, default `0`
 /// - `"reservoir_frame_delay"`: number of temporal units over which to distribute the reservoir usage, default `None`
-/// - `"rdo_lookahead_frames"`: number of frames to read ahead for the RDO lookahead computation, default `40`
-/// - `"low_latency"`: flag to enable low latency mode, default `false`
+/// - `"rdo_lookahead_frames"`: frames used for rate-distortion optimization
+///   lookahead (default `20` at speed `6`). Keyframe decisions and frame
+///   reordering can require additional input before the first packet.
+/// - `"low_latency"`: disable frame reordering, default `false`. Lookahead
+///   still applies when this is enabled.
 /// - `"enable_timing_info"`: flag to enable signaling timing info in the bitstream, default `false`
 /// - `"still_picture"`: flag for still picture mode, default `false`
 /// - `"no_scene_detection"`: flag to disable scene detection, default `false`
