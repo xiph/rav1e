@@ -11,9 +11,10 @@ use chacha20::ChaCha20Rng;
 use criterion::*;
 use rand::{RngExt, SeedableRng};
 use rav1e::bench::cpu_features::*;
+use rav1e::bench::frame::{AsRegion, Plane};
 use rav1e::bench::transform;
 use rav1e::bench::transform::{
-  forward_transform, get_valid_txfm_types, TxSize,
+  forward_transform, get_valid_txfm_types, inverse_transform_add, TxSize,
 };
 use std::mem::MaybeUninit;
 
@@ -122,8 +123,48 @@ pub fn bench_forward_transforms(c: &mut Criterion) {
   group.finish();
 }
 
+pub fn bench_inverse_transform_add(c: &mut Criterion) {
+  use TxSize::*;
+
+  let mut group = c.benchmark_group("inverse_transform_add");
+  let mut rng = ChaCha20Rng::from_seed([0; 32]);
+  let cpu = CpuFeatureLevel::default();
+
+  for tx_size in [TX_4X4, TX_8X8, TX_16X16, TX_32X32] {
+    let area = tx_size.area();
+    let input: Vec<i16> =
+      (0..area).map(|_| rng.random_range(-255..256)).collect();
+    let prediction = Plane::from_slice(&vec![128u8; area], tx_size.width());
+
+    for &tx_type in get_valid_txfm_types(tx_size) {
+      group.bench_function(format!("{tx_size:?}_{tx_type:?}"), |b| {
+        // Restore the prediction outside the timed section to avoid clipping
+        // from repeatedly adding residuals to the same pixels.
+        b.iter_batched_ref(
+          || prediction.clone(),
+          |dst| {
+            inverse_transform_add(
+              &input,
+              &mut dst.as_region_mut(),
+              area as u16,
+              tx_size,
+              tx_type,
+              8,
+              cpu,
+            );
+          },
+          BatchSize::LargeInput,
+        )
+      });
+    }
+  }
+
+  group.finish();
+}
+
 criterion_group!(
   inverse_transforms,
+  bench_inverse_transform_add,
   av1_idct4,
   av1_idct8,
   av1_iidentity4,
