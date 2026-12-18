@@ -214,7 +214,9 @@ pub struct CliOptions {
   /// Matrix coefficients used to describe color parameters
   #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
   pub matrix: Option<MatrixCoefficients>,
-  /// Mastering display primaries in the form of G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)
+  /// Mastering display: G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min).
+  /// Use decimal chromaticities from 0 to 1 and luminance in cd/m².
+  /// Example: G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.005)
   #[clap(long, help_heading = "VIDEO METADATA")]
   pub mastering_display: Option<String>,
   /// Content light level used to describe content luminosity (cll,fall)
@@ -512,6 +514,56 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   })
 }
 
+fn parse_mastering_display(
+  mastering_display: &str,
+) -> Result<MasteringDisplay, CliError> {
+  let (g_x, g_y, b_x, b_y, r_x, r_y, wp_x, wp_y, max_lum, min_lum) =
+      scan_fmt!(
+        mastering_display,
+        "G({},{})B({},{})R({},{})WP({},{})L({},{})",
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64
+      )
+      .map_err(|_| CliError::new("Invalid --mastering-display: expected G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)"))?;
+
+  let coords = [g_x, g_y, b_x, b_y, r_x, r_y, wp_x, wp_y];
+  if !coords.iter().all(|v| (0.0..=1.0).contains(v)) {
+    return Err(CliError::new(
+      "--mastering-display requires decimal coordinates from 0 to 1 and luminance in cd/m². For pre-scaled values, divide coordinates by 50000 and luminance by 10000.",
+    ));
+  }
+  // AV1 section 6.7.4 uses 0.16 for chromaticity, 24.8 for maximum
+  // luminance and 18.14 for minimum luminance.
+  let max = (max_lum * 256.0).round();
+  let min = (min_lum * 16384.0).round();
+  if !(0.0..=max_lum).contains(&min_lum)
+    || max > f64::from(u32::MAX)
+    || min > f64::from(u32::MAX)
+  {
+    return Err(CliError::new(
+      "Invalid --mastering-display luminance: expected L(max,min) in cd/m²",
+    ));
+  }
+  let point = |x: f64, y: f64| ChromaticityPoint {
+    x: (x * 65536.0).round() as u16,
+    y: (y * 65536.0).round() as u16,
+  };
+  Ok(MasteringDisplay {
+    primaries: [point(r_x, r_y), point(g_x, g_y), point(b_x, b_y)],
+    white_point: point(wp_x, wp_y),
+    max_luminance: max as u32,
+    min_luminance: min as u32,
+  })
+}
+
 fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   let maybe_quantizer = matches.quantizer;
   let maybe_bitrate = matches.bitrate;
@@ -596,66 +648,11 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
     })
   };
 
-  cfg.mastering_display = matches.mastering_display.as_ref().map(|mastering_display| {
-    let (g_x, g_y, b_x, b_y, r_x, r_y, wp_x, wp_y, max_lum, min_lum) =
-      scan_fmt!(
-        mastering_display,
-        "G({},{})B({},{})R({},{})WP({},{})L({},{})",
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64,
-        f64
-      )
-      .expect("Cannot parse the mastering display option");
-
-    /* AV1 spec sec. 6.7.4 "Metadata high dynamic range mastering display color volume semantics"
-     * specifies chromaticity coords as 0.16 fixed-point numbers, which have a max float value
-     * of 0.9999847412109375 (rounding to 1).
-     */
-    let chromaticity_range = 0.0..=1.0;
-    if !chromaticity_range.contains(&g_x)
-      || !chromaticity_range.contains(&g_y)
-      || !chromaticity_range.contains(&b_x)
-      || !chromaticity_range.contains(&b_y)
-      || !chromaticity_range.contains(&r_x)
-      || !chromaticity_range.contains(&r_y)
-      || !chromaticity_range.contains(&wp_x)
-      || !chromaticity_range.contains(&wp_y)
-    {
-      warn!(
-        "Chromaticity coordinates will be trimmed to the range 0.0 to 1.0 (see AV1 spec sec. 6.7.4)."
-      );
-    }
-
-    MasteringDisplay {
-      primaries: [
-        ChromaticityPoint {
-          x: (r_x * ((1 << 16) as f64)).round() as u16,
-          y: (r_y * ((1 << 16) as f64)).round() as u16,
-        },
-        ChromaticityPoint {
-          x: (g_x * ((1 << 16) as f64)).round() as u16,
-          y: (g_y * ((1 << 16) as f64)).round() as u16,
-        },
-        ChromaticityPoint {
-          x: (b_x * ((1 << 16) as f64)).round() as u16,
-          y: (b_y * ((1 << 16) as f64)).round() as u16,
-        },
-      ],
-      white_point: ChromaticityPoint {
-        x: (wp_x * ((1 << 16) as f64)).round() as u16,
-        y: (wp_y * ((1 << 16) as f64)).round() as u16,
-      },
-      max_luminance: (max_lum * ((1 << 8) as f64)).round() as u32,
-      min_luminance: (min_lum * ((1 << 14) as f64)).round() as u32,
-    }
-  });
+  cfg.mastering_display = matches
+    .mastering_display
+    .as_deref()
+    .map(parse_mastering_display)
+    .transpose()?;
 
   cfg.content_light =
     matches.content_light.as_ref().and_then(|content_light| {
@@ -718,4 +715,26 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   Ok(cfg)
+}
+
+#[test]
+fn mastering_display_units() {
+  let info = parse_mastering_display(
+    "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.005)",
+  )
+  .unwrap();
+  assert_eq!(
+    info.primaries.map(|p| (p.x, p.y)),
+    [(46399, 19137), (11141, 52232), (8585, 3015)]
+  );
+  assert_eq!((info.white_point.x, info.white_point.y), (20493, 21561));
+  assert_eq!((info.max_luminance, info.min_luminance), (256000, 82));
+  for bad in [
+    "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)",
+    "G(0,1)B(0,0)R(1,0)WP(0.3,0.3)L(1,10)",
+    "G(0,1)B(0,0)R(1,0)WP(0.3,0.3)L(20000000,0)",
+    "invalid",
+  ] {
+    assert!(parse_mastering_display(bad).is_err());
+  }
 }
