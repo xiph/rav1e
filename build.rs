@@ -193,6 +193,38 @@ fn strip_command() -> Option<String> {
   Some("strip".into())
 }
 
+/// The aarch64 assembly uses GNU syntax, which MSVC's `cl.exe` can't
+/// assemble: it skips `.S` files and the link then fails. Use clang instead,
+/// either the compiler set through `CC` or the one Visual Studio installs
+/// with its "C++ Clang tools for Windows" component.
+#[cfg(feature = "asm")]
+fn msvc_assembler(build: &mut cc::Build) {
+  let target = env::var("TARGET").unwrap();
+  let cc_vars = [
+    format!("CC_{target}"),
+    format!("CC_{}", target.replace('-', "_")),
+    "TARGET_CC".to_owned(),
+    "CC".to_owned(),
+  ];
+  for var in &cc_vars {
+    println!("cargo:rerun-if-env-changed={var}");
+  }
+  if cc_vars.iter().any(|var| env::var_os(var).is_some()) {
+    return;
+  }
+
+  match cc::windows_registry::find_tool(&target, "clang.exe") {
+    Some(clang) => {
+      build.compiler(clang.path());
+    }
+    None => panic!(
+      "Building the aarch64 assembly with MSVC needs clang. Install the \
+       \"C++ Clang tools for Windows\" component of Visual Studio, set CC to \
+       a clang executable, or disable the \"asm\" feature."
+    ),
+  }
+}
+
 #[cfg(feature = "asm")]
 fn build_asm_files() {
   let mut config = "
@@ -230,7 +262,11 @@ fn build_asm_files() {
   if let Some((hash, hash_path)) =
     hash_changed(asm_files, &out_dir, &dest_path)
   {
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
+      msvc_assembler(&mut build);
+    }
+    build
       .files(asm_files)
       .include(".")
       .include(&out_dir)
