@@ -92,6 +92,19 @@ pub const BWDREF_ALTREF2_FRAMES: usize = 7; // { BWDREF_FRAME, ALTREF2_FRAME }
 pub const ALTREF2_ALTREF_FRAMES: usize = 8; // { ALTREF2_FRAME, ALTREF_FRAME }
 pub const TOTAL_UNIDIR_COMP_REFS: usize = 9;
 
+/// The pairs of references on the same side that can be coded as a
+/// unidirectional compound.
+pub const UNIDIR_COMP_PAIRS: [[RefType; 2]; 4] = [
+  [LAST_FRAME, LAST2_FRAME],
+  [LAST_FRAME, LAST3_FRAME],
+  [LAST_FRAME, GOLDEN_FRAME],
+  [BWDREF_FRAME, ALTREF_FRAME],
+];
+
+pub fn is_unidir_comp_pair(rf: [RefType; 2]) -> bool {
+  UNIDIR_COMP_PAIRS.contains(&rf)
+}
+
 // NOTE: UNIDIR_COMP_REFS is the number of uni-directional reference pairs
 //       that are explicitly signaled.
 pub const UNIDIR_COMP_REFS: usize = BWDREF_ALTREF_FRAMES + 1;

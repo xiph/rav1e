@@ -1126,12 +1126,12 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
 ) -> PartitionParameters {
   let mut best = PartitionParameters::default();
 
-  // we can never have more than 7 reference frame sets
-  let mut ref_frames_set = ArrayVec::<_, 7>::new();
+  // at most 6 single references (LAST3 is not searched alone) and 5
+  // compound pairs (one bidirectional and four unidirectional)
+  let mut ref_frames_set = ArrayVec::<_, 11>::new();
   // again, max of 7 ref slots
   let mut ref_slot_set = ArrayVec::<_, 7>::new();
-  // our implementation never returns more than 3 at the moment
-  let mut mvs_from_me = ArrayVec::<_, 3>::new();
+  let mut mvs_from_me = ArrayVec::<_, 11>::new();
   let mut fwdref = None;
   let mut bwdref = None;
 
@@ -1155,11 +1155,12 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   }
   assert!(!ref_frames_set.is_empty());
 
-  let mut inter_mode_set = ArrayVec::<(PredictionMode, usize), 20>::new();
-  let mut mvs_set = ArrayVec::<[MotionVector; 2], 20>::new();
-  let mut satds = ArrayVec::<u32, 20>::new();
-  let mut mv_stacks = ArrayVec::<_, 20>::new();
-  let mut mode_contexts = ArrayVec::<_, 7>::new();
+  // up to 6 modes per single reference and 8 per compound pair
+  let mut inter_mode_set = ArrayVec::<(PredictionMode, usize), 76>::new();
+  let mut mvs_set = ArrayVec::<[MotionVector; 2], 76>::new();
+  let mut satds = ArrayVec::<u32, 76>::new();
+  let mut mv_stacks = ArrayVec::<_, 11>::new();
+  let mut mode_contexts = ArrayVec::<_, 11>::new();
 
   for (i, &ref_frames) in ref_frames_set.iter().enumerate() {
     let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
@@ -1236,37 +1237,60 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
 
   // To use non single reference modes, block width and height must be greater than 4.
   if fi.reference_mode != ReferenceMode::SINGLE && sz >= 2 {
-    // Adding compound candidate
-    if let Some(r0) = fwdref {
-      if let Some(r1) = bwdref {
-        let ref_frames = [ref_frames_set[r0][0], ref_frames_set[r1][0]];
-        ref_frames_set.push(ref_frames);
-        let mv0 = mvs_from_me[r0][0];
-        let mv1 = mvs_from_me[r1][0];
-        mvs_from_me.push([mv0, mv1]);
-        let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
-        mode_contexts.push(cw.find_mvrefs(
-          tile_bo,
-          ref_frames,
-          &mut mv_stack,
-          bsize,
-          fi,
-          true,
-        ));
-        for &x in RAV1E_INTER_COMPOUND_MODES {
-          // exclude any NEAR mode based on speed setting
-          if fi.config.speed_settings.motion.include_near_mvs
-            || !x.has_nearmv()
-          {
-            let mv_stack_idx = ref_frames_set.len() - 1;
-            // exclude NEAR modes if the mv_stack is too short
-            if !(x.has_nearmv() && x.ref_mv_idx() >= mv_stack.len()) {
-              inter_mode_set.push((x, mv_stack_idx));
-            }
+    // Compound candidates: the first forward and backward references, then
+    // the unidirectional pairs whose references are both searched alone
+    let num_single = ref_frames_set.len();
+    let mut pairs = ArrayVec::<(usize, usize), 5>::new();
+    if let (Some(r0), Some(r1)) = (fwdref, bwdref) {
+      pairs.push((r0, r1));
+    }
+    if fi.config.speed_settings.motion.unidir_compound {
+      let index_of = |rf: RefType| {
+        ref_frames_set[..num_single].iter().position(|r| r[0] == rf)
+      };
+      // Distinct slots may still hold the same frame, e.g. after a keyframe
+      let order_hint = |rf: RefType| {
+        fi.rec_buffer.frames[fi.ref_frames[rf.to_index()] as usize]
+          .as_ref()
+          .map(|rec| rec.order_hint)
+      };
+      for [rf0, rf1] in UNIDIR_COMP_PAIRS {
+        if order_hint(rf0) == order_hint(rf1) {
+          continue;
+        }
+        if let (Some(r0), Some(r1)) = (index_of(rf0), index_of(rf1)) {
+          pairs.push((r0, r1));
+        }
+      }
+    }
+
+    for (r0, r1) in pairs {
+      let ref_frames = [ref_frames_set[r0][0], ref_frames_set[r1][0]];
+      ref_frames_set.push(ref_frames);
+      let mv0 = mvs_from_me[r0][0];
+      let mv1 = mvs_from_me[r1][0];
+      mvs_from_me.push([mv0, mv1]);
+      let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
+      mode_contexts.push(cw.find_mvrefs(
+        tile_bo,
+        ref_frames,
+        &mut mv_stack,
+        bsize,
+        fi,
+        true,
+      ));
+      for &x in RAV1E_INTER_COMPOUND_MODES {
+        // exclude any NEAR mode based on speed setting
+        if fi.config.speed_settings.motion.include_near_mvs || !x.has_nearmv()
+        {
+          let mv_stack_idx = ref_frames_set.len() - 1;
+          // exclude NEAR modes if the mv_stack is too short
+          if !(x.has_nearmv() && x.ref_mv_idx() >= mv_stack.len()) {
+            inter_mode_set.push((x, mv_stack_idx));
           }
         }
-        mv_stacks.push(mv_stack);
       }
+      mv_stacks.push(mv_stack);
     }
   }
 
@@ -1357,7 +1381,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   });
 
   let mut sorted =
-    izip!(inter_mode_set, mvs_set, satds).collect::<ArrayVec<_, 20>>();
+    izip!(inter_mode_set, mvs_set, satds).collect::<ArrayVec<_, 76>>();
   if num_modes_rdo != sorted.len() {
     sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
   }

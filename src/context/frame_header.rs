@@ -46,6 +46,16 @@ impl CDFContext {
 }
 
 impl ContextWriter<'_> {
+  fn get_pred_ctx_last2_or_l3gld(&self, bo: TileBlockOffset) -> usize {
+    let ref_counts = self.bc.blocks[bo].neighbors_ref_counts;
+
+    let l2_count = ref_counts[LAST2_FRAME.to_index()];
+    let l3_gold_count =
+      ref_counts[LAST3_FRAME.to_index()] + ref_counts[GOLDEN_FRAME.to_index()];
+
+    ContextWriter::ref_count_ctx(l2_count, l3_gold_count)
+  }
+
   fn get_ref_frame_ctx_b0(&self, bo: TileBlockOffset) -> usize {
     let ref_counts = self.bc.blocks[bo].neighbors_ref_counts;
 
@@ -82,13 +92,31 @@ impl ContextWriter<'_> {
     }
 
     if comp_mode {
-      let comp_ref_type: u32 = 1; // bidir
+      // Both references on the same side of the reference list
+      let unidir = rf[0].is_bwd_ref() == rf[1].is_bwd_ref();
+      let comp_ref_type = !unidir as u32;
       let ctx = self.get_comp_ref_type_ctx(bo);
       let cdf = &self.fc.comp_ref_type_cdf[ctx];
       symbol_with_update!(self, w, comp_ref_type, cdf);
 
-      if comp_ref_type == 0 {
-        unimplemented!();
+      if unidir {
+        assert!(is_unidir_comp_pair(rf), "invalid unidir pair {rf:?}");
+        let uni_comp_ref = rf[0] == BWDREF_FRAME;
+        let ctx = self.get_ref_frame_ctx_b0(bo);
+        let cdf = &self.fc.uni_comp_ref_cdf[ctx][0];
+        symbol_with_update!(self, w, uni_comp_ref as u32, cdf);
+        if !uni_comp_ref {
+          let uni_comp_ref_p1 = rf[1] != LAST2_FRAME;
+          let ctx = self.get_pred_ctx_last2_or_l3gld(bo);
+          let cdf = &self.fc.uni_comp_ref_cdf[ctx][1];
+          symbol_with_update!(self, w, uni_comp_ref_p1 as u32, cdf);
+          if uni_comp_ref_p1 {
+            let uni_comp_ref_p2 = rf[1] == GOLDEN_FRAME;
+            let ctx = self.get_pred_ctx_last3_or_gold(bo);
+            let cdf = &self.fc.uni_comp_ref_cdf[ctx][2];
+            symbol_with_update!(self, w, uni_comp_ref_p2 as u32, cdf);
+          }
+        }
       } else {
         let compref = rf[0] == GOLDEN_FRAME || rf[0] == LAST3_FRAME;
         let ctx = self.get_pred_ctx_ll2_or_l3gld(bo);
