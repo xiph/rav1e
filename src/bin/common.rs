@@ -33,6 +33,7 @@ pub mod built_info {
 #[clap(
   name = "rav1e",
   styles = get_styles(),
+  subcommand_negates_reqs = true,
   version = get_version(),
   long_version = get_long_version(),
   about = "AV1 video encoder",
@@ -40,11 +41,17 @@ pub mod built_info {
 )]
 pub struct CliOptions {
   /// Uncompressed YUV4MPEG2 video input
-  #[clap(value_parser, help_heading = "INPUT/OUTPUT")]
-  pub input: PathBuf,
+  #[clap(required = true, value_parser, help_heading = "INPUT/OUTPUT")]
+  pub input: Option<PathBuf>,
   /// Compressed AV1 in IVF video output
-  #[clap(long, short, value_parser, help_heading = "INPUT/OUTPUT")]
-  pub output: PathBuf,
+  #[clap(
+    long,
+    short,
+    required = true,
+    value_parser,
+    help_heading = "INPUT/OUTPUT"
+  )]
+  pub output: Option<PathBuf>,
   /// Overwrite output file.
   #[clap(short = 'y', help_heading = "INPUT/OUTPUT")]
   pub overwrite: bool,
@@ -313,16 +320,17 @@ fn get_long_version() -> &'static str {
 
 #[derive(Subcommand)]
 pub enum Commands {
-  /// Advanced features
+  /// Generate shell completions, or save/load a configuration while encoding.
+  /// For save/load, pass INPUT and -o OUTPUT before advanced.
   Advanced {
     /// Output to stdout the completion definition for the shell
-    #[clap(long, short, value_parser)]
+    #[clap(long, short, value_parser, conflicts_with_all = ["save_config", "load_config"])]
     completion: Option<Shell>,
     /// Save the current configuration in a toml file
     #[clap(long, short, value_parser)]
     save_config: Option<PathBuf>,
     /// Load the encoder configuration from a toml file
-    #[clap(long, short, value_parser, conflicts_with = "save-config")]
+    #[clap(long, short, value_parser, conflicts_with = "save_config")]
     load_config: Option<PathBuf>,
   },
 }
@@ -426,7 +434,9 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
               .and_then(|mut f| f.read_to_string(&mut config))
               .map_err(|e| e.context("Cannot open the configuration file"))?;
 
-            enc = Some(toml::from_str(&config).unwrap());
+            enc = Some(toml::from_str(&config).map_err(|e| {
+              CliError::new(&format!("Cannot parse configuration: {e}"))
+            })?);
           }
         }
         #[cfg(not(feature = "serialize"))]
@@ -443,6 +453,11 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     }
   }
 
+  // Shell completion is the only command that does not encode video.
+  let (Some(os_input), Some(output)) = (&matches.input, &matches.output)
+  else {
+    return Err(CliError::new("Specify INPUT and -o OUTPUT before advanced"));
+  };
   let rec = match matches.reconstruction.as_ref() {
     Some(f) => Some(Box::new(
       File::create(f)
@@ -451,7 +466,6 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     None => None,
   };
 
-  let os_input = &matches.input;
   let io = EncoderIO {
     input: match os_input.to_str() {
       Some("-") => Box::new(io::stdin()) as Box<dyn Read + Send>,
@@ -460,7 +474,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
           .map_err(|e| e.context("Cannot open input file"))?,
       ) as Box<dyn Read + Send>,
     },
-    output: create_muxer(&matches.output, matches.overwrite)?,
+    output: create_muxer(output, matches.overwrite)?,
     rec,
   };
 
