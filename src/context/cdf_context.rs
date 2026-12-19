@@ -8,6 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use super::*;
+use crate::predict::FilterIntraMode;
 use std::marker::PhantomData;
 
 pub const CDF_LEN_MAX: usize = 16;
@@ -18,6 +19,10 @@ pub struct CDFContextCheckpoint {
   large: usize,
 }
 
+/// Fields are ordered by CDF length. `CDFContextLog` saves and restores a
+/// fixed-size window from the start of each CDF, and windows of the larger
+/// CDFs are rolled back after those of the smaller ones, so a larger CDF must
+/// never be followed by a smaller one.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CDFContext {
@@ -61,6 +66,8 @@ pub struct CDFContext {
 
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
+  pub filter_intra_mode_cdf:
+    [u16; FilterIntraMode::FILTER_INTRA_MODES as usize],
 
   pub eob_flag_cdf32: [[[u16; 6]; 2]; PLANE_TYPES],
 
@@ -133,6 +140,7 @@ impl CDFContext {
       intra_inter_cdfs: default_intra_inter_cdf,
       angle_delta_cdf: default_angle_delta_cdf,
       filter_intra_cdfs: default_filter_intra_cdfs,
+      filter_intra_mode_cdf: default_filter_intra_mode_cdf,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
       comp_mode_cdf: default_comp_mode_cdf,
@@ -229,6 +237,7 @@ impl CDFContext {
     reset_2d!(self.intra_inter_cdfs);
     reset_2d!(self.angle_delta_cdf);
     reset_2d!(self.filter_intra_cdfs);
+    reset_1d!(self.filter_intra_mode_cdf);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
     reset_2d!(self.comp_mode_cdf);
@@ -363,6 +372,10 @@ impl CDFContext {
       self.filter_intra_cdfs.first().unwrap().as_ptr() as usize;
     let filter_intra_cdfs_end =
       filter_intra_cdfs_start + size_of_val(&self.filter_intra_cdfs);
+    let filter_intra_mode_cdf_start =
+      self.filter_intra_mode_cdf.as_ptr() as usize;
+    let filter_intra_mode_cdf_end =
+      filter_intra_mode_cdf_start + size_of_val(&self.filter_intra_mode_cdf);
     let palette_y_mode_cdfs_start =
       self.palette_y_mode_cdfs.first().unwrap().as_ptr() as usize;
     let palette_y_mode_cdfs_end =
@@ -497,6 +510,11 @@ impl CDFContext {
       ("intra_inter_cdfs", intra_inter_cdfs_start, intra_inter_cdfs_end),
       ("angle_delta_cdf", angle_delta_cdf_start, angle_delta_cdf_end),
       ("filter_intra_cdfs", filter_intra_cdfs_start, filter_intra_cdfs_end),
+      (
+        "filter_intra_mode_cdf",
+        filter_intra_mode_cdf_start,
+        filter_intra_mode_cdf_end,
+      ),
       (
         "palette_y_mode_cdfs",
         palette_y_mode_cdfs_start,

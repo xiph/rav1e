@@ -1003,7 +1003,6 @@ pub static default_comp_group_idx_cdfs: [[u16; 2]; COMP_GROUP_IDX_CONTEXTS] =
 #[allow(unused)]
 pub static default_intrabc_cdf: [u16; 2] = cdf([30531]);
 
-#[allow(unused)]
 pub static default_filter_intra_mode_cdf: [u16;
   FilterIntraMode::FILTER_INTRA_MODES as usize] =
   cdf([8949, 12776, 17211, 29558]);

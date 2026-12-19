@@ -215,6 +215,24 @@ impl PredictionMode {
     let x = frame_x as usize - tile_rect.x;
     let y = frame_y as usize - tile_rect.y;
 
+    if let IntraParam::FilterIntra(filter_mode) = intra_param {
+      debug_assert_eq!(self, PredictionMode::DC_PRED);
+      let (width, height) = (tx_size.width(), tx_size.height());
+      // left pixels are ordered from bottom to top and right-aligned
+      let (left, top_left, above) = edge_buf.as_slices();
+      rust::pred_filter_intra(
+        dst,
+        &above[..width],
+        &left[left.len() - height..],
+        top_left[0],
+        filter_mode,
+        width,
+        height,
+        bit_depth,
+      );
+      return;
+    }
+
     let variant = PredictionVariant::new(x, y);
 
     let alpha = match intra_param {
@@ -518,10 +536,91 @@ pub enum FilterIntraMode {
   FILTER_INTRA_MODES,
 }
 
+impl FilterIntraMode {
+  /// All filter intra modes that can be signaled.
+  pub const ALL: [FilterIntraMode; 5] = [
+    FilterIntraMode::FILTER_DC_PRED,
+    FilterIntraMode::FILTER_V_PRED,
+    FilterIntraMode::FILTER_H_PRED,
+    FilterIntraMode::FILTER_D157_PRED,
+    FilterIntraMode::FILTER_PAETH_PRED,
+  ];
+
+  /// Returns the intra direction that replaces `DC_PRED` when selecting the
+  /// transform type of a filter intra block
+  /// (`Filter_Intra_Mode_To_Intra_Dir` in the AV1 specification).
+  pub const fn intra_dir(self) -> PredictionMode {
+    match self {
+      FilterIntraMode::FILTER_V_PRED => PredictionMode::V_PRED,
+      FilterIntraMode::FILTER_H_PRED => PredictionMode::H_PRED,
+      FilterIntraMode::FILTER_D157_PRED => PredictionMode::D157_PRED,
+      _ => PredictionMode::DC_PRED,
+    }
+  }
+}
+
+/// Taps of the recursive filter intra predictor, in the order of the AV1
+/// specification: `[mode][output pixel][input pixel]`, where the inputs are
+/// the top-left, the four above and the two left neighbors of a 4x2 unit.
+const FILTER_INTRA_TAPS: [[[i8; 7]; 8]; 5] = [
+  [
+    [-6, 10, 0, 0, 0, 12, 0],
+    [-5, 2, 10, 0, 0, 9, 0],
+    [-3, 1, 1, 10, 0, 7, 0],
+    [-3, 1, 1, 2, 10, 5, 0],
+    [-4, 6, 0, 0, 0, 2, 12],
+    [-3, 2, 6, 0, 0, 2, 9],
+    [-3, 2, 2, 6, 0, 2, 7],
+    [-3, 1, 2, 2, 6, 3, 5],
+  ],
+  [
+    [-10, 16, 0, 0, 0, 10, 0],
+    [-6, 0, 16, 0, 0, 6, 0],
+    [-4, 0, 0, 16, 0, 4, 0],
+    [-2, 0, 0, 0, 16, 2, 0],
+    [-10, 16, 0, 0, 0, 0, 10],
+    [-6, 0, 16, 0, 0, 0, 6],
+    [-4, 0, 0, 16, 0, 0, 4],
+    [-2, 0, 0, 0, 16, 0, 2],
+  ],
+  [
+    [-8, 8, 0, 0, 0, 16, 0],
+    [-8, 0, 8, 0, 0, 16, 0],
+    [-8, 0, 0, 8, 0, 16, 0],
+    [-8, 0, 0, 0, 8, 16, 0],
+    [-4, 4, 0, 0, 0, 0, 16],
+    [-4, 0, 4, 0, 0, 0, 16],
+    [-4, 0, 0, 4, 0, 0, 16],
+    [-4, 0, 0, 0, 4, 0, 16],
+  ],
+  [
+    [-2, 8, 0, 0, 0, 10, 0],
+    [-1, 3, 8, 0, 0, 6, 0],
+    [-1, 2, 3, 8, 0, 4, 0],
+    [0, 1, 2, 3, 8, 2, 0],
+    [-1, 4, 0, 0, 0, 3, 10],
+    [-1, 3, 4, 0, 0, 4, 6],
+    [-1, 2, 3, 4, 0, 4, 4],
+    [-1, 2, 2, 3, 4, 3, 3],
+  ],
+  [
+    [-12, 14, 0, 0, 0, 14, 0],
+    [-10, 0, 14, 0, 0, 12, 0],
+    [-9, 0, 0, 14, 0, 11, 0],
+    [-8, 0, 0, 0, 14, 10, 0],
+    [-10, 12, 0, 0, 0, 0, 14],
+    [-9, 1, 12, 0, 0, 0, 12],
+    [-8, 0, 0, 12, 0, 1, 11],
+    [-7, 0, 0, 1, 12, 1, 9],
+  ],
+];
+
 #[derive(Copy, Clone, Debug)]
 pub enum IntraParam {
   AngleDelta(i8),
   Alpha(i16),
+  /// Use the given filter intra mode instead of `DC_PRED` (luma only)
+  FilterIntra(FilterIntraMode),
   None,
 }
 
@@ -854,6 +953,50 @@ pub(crate) mod rust {
   ) {
     for line in output.rows_iter_mut().take(height) {
       line[..width].copy_from_slice(&above[..width])
+    }
+  }
+
+  /// Recursive filter intra prediction: each 4x2 unit is predicted from its
+  /// top-left, four above and two left neighbors, which may themselves be
+  /// predicted pixels of earlier units.
+  pub(crate) fn pred_filter_intra<T: Pixel>(
+    output: &mut PlaneRegionMut<'_, T>, above: &[T], left: &[T],
+    above_left: T, mode: FilterIntraMode, width: usize, height: usize,
+    bit_depth: usize,
+  ) {
+    let taps = &FILTER_INTRA_TAPS[mode as usize];
+    let max = (1 << bit_depth) - 1;
+    // `left` is ordered from bottom to top
+    let left_at = |r: usize| left[height - 1 - r];
+
+    for y in (0..height).step_by(2) {
+      for x in (0..width).step_by(4) {
+        let mut p = [0i32; 7];
+        p[0] = match (x, y) {
+          (0, 0) => above_left,
+          (_, 0) => above[x - 1],
+          (0, _) => left_at(y - 1),
+          _ => output[y - 1][x - 1],
+        }
+        .into();
+        for i in 0..4 {
+          p[1 + i] =
+            if y == 0 { above[x + i] } else { output[y - 1][x + i] }.into();
+        }
+        for i in 0..2 {
+          p[5 + i] =
+            if x == 0 { left_at(y + i) } else { output[y + i][x - 1] }.into();
+        }
+
+        for (k, tap) in taps.iter().enumerate() {
+          let sum: i32 =
+            tap.iter().zip(p.iter()).map(|(&t, &v)| i32::from(t) * v).sum();
+          // Negative sums clip to 0 with either rounding of the spec's
+          // Round2Signed(), so a plain arithmetic shift is exact.
+          output[y + k / 4][x + k % 4] =
+            T::cast_from(((sum + 8) >> 4).clamp(0, max));
+        }
+      }
     }
   }
 
@@ -1615,6 +1758,88 @@ mod test {
         None,
       );
       assert_eq!(&output.data[..], expected);
+    }
+  }
+
+  /// The recursive intra filter process, transcribed directly from the AV1
+  /// specification with `AboveRow[-1]` as the top-left pixel.
+  fn filter_intra_reference(
+    above_row: &[i32], left_col: &[i32], mode: usize, w: usize, h: usize,
+    bit_depth: usize,
+  ) -> Vec<Vec<i32>> {
+    let above = |i: isize| above_row[(i + 1) as usize];
+    let mut pred = vec![vec![0i32; w]; h];
+    for i2 in 0..h / 2 {
+      for j4 in 0..w / 4 {
+        let mut p = [0i32; 7];
+        for (i, v) in p.iter_mut().enumerate() {
+          *v = if i < 5 {
+            if i2 == 0 {
+              above(((j4 << 2) + i) as isize - 1)
+            } else if j4 == 0 && i == 0 {
+              left_col[(i2 << 1) - 1]
+            } else {
+              pred[(i2 << 1) - 1][(j4 << 2) + i - 1]
+            }
+          } else if j4 == 0 {
+            left_col[(i2 << 1) + i - 5]
+          } else {
+            pred[(i2 << 1) + i - 5][(j4 << 2) - 1]
+          };
+        }
+        for i in 0..8 {
+          let pr: i32 =
+            (0..7).map(|j| FILTER_INTRA_TAPS[mode][i][j] as i32 * p[j]).sum();
+          let rounded =
+            if pr >= 0 { (pr + 8) >> 4 } else { -((-pr + 8) >> 4) };
+          pred[(i2 << 1) + (i >> 2)][(j4 << 2) + (i & 3)] =
+            rounded.clamp(0, (1 << bit_depth) - 1);
+        }
+      }
+    }
+    pred
+  }
+
+  #[test]
+  fn pred_filter_intra_matches_spec() {
+    let (w, h) = (16, 8);
+    for bit_depth in [8, 10] {
+      let max = (1 << bit_depth) - 1;
+      // Edges with strong steps, so that both clipping bounds are reached
+      let above_row: Vec<i32> =
+        (0..=w).map(|i| if i % 3 == 0 { max } else { i as i32 * 7 }).collect();
+      let left_col: Vec<i32> =
+        (0..h).map(|i| if i % 2 == 0 { 0 } else { max - i as i32 }).collect();
+      // rav1e passes the left column ordered from bottom to top
+      let left: Vec<u16> = left_col.iter().rev().map(|&v| v as u16).collect();
+      let above: Vec<u16> = above_row[1..].iter().map(|&v| v as u16).collect();
+
+      for mode in FilterIntraMode::ALL {
+        let mut output = Plane::from_slice(&vec![0u16; w * h], w);
+        pred_filter_intra(
+          &mut output.as_region_mut(),
+          &above,
+          &left,
+          above_row[0] as u16,
+          mode,
+          w,
+          h,
+          bit_depth,
+        );
+        let expected = filter_intra_reference(
+          &above_row,
+          &left_col,
+          mode as usize,
+          w,
+          h,
+          bit_depth,
+        );
+        for (r, row) in expected.iter().enumerate() {
+          let got: Vec<i32> =
+            output.data[r * w..][..w].iter().map(|&v| v.into()).collect();
+          assert_eq!(&got, row, "mode {mode:?}, {bit_depth}-bit, row {r}");
+        }
+      }
     }
   }
 
