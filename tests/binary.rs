@@ -57,6 +57,52 @@ mod binary {
     cmd
   }
 
+  #[test]
+  fn frame_rate_override_applies_to_reconstruction_and_bitrate() {
+    check_frame_rate(get_rav1e_command(false));
+    #[cfg(all(feature = "channel-api", feature = "unstable"))]
+    check_frame_rate(Command::new(env!("CARGO_BIN_EXE_rav1e-ch")));
+  }
+
+  fn check_frame_rate(mut cmd: Command) {
+    let recon = get_tempfile_path("y4m");
+    let output = cmd
+      .args([
+        "--threads",
+        "2",
+        "--frame-rate",
+        "30000",
+        "--time-scale",
+        "1001",
+        "--limit",
+        "1",
+        "--speed",
+        "10",
+        "--reconstruction",
+      ])
+      .arg(&recon)
+      .args(["-o", "-", "-"])
+      .write_stdin(get_y4m_input())
+      .assert()
+      .success();
+    let y4m = std::fs::read(&recon).unwrap();
+    std::fs::remove_file(recon).unwrap();
+    let header = y4m.split(|&v| v == b'\n').next().unwrap();
+    assert!(std::str::from_utf8(header).unwrap().contains(" F30000:1001 "));
+
+    let output = output.get_output();
+    // IVF stores the frame rate as a numerator and denominator.
+    assert_eq!(&output.stdout[16..20], &30000u32.to_le_bytes());
+    assert_eq!(&output.stdout[20..24], &1001u32.to_le_bytes());
+
+    // Exclude the IVF file and frame headers from the video bitrate.
+    let frame_len =
+      u32::from_le_bytes(output.stdout[32..36].try_into().unwrap());
+    let bits_per_second = (frame_len as u64 * 8 * 30000) / 1001;
+    let rate = format!("{:.2} Kb/s", bits_per_second as f64 / 1000.);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&rate));
+  }
+
   #[interpolate_test(low_bitdepth, false)]
   #[interpolate_test(high_bitdepth, true)]
   fn one_pass_qp_based(high_bitdepth: bool) {
