@@ -54,14 +54,17 @@ pub struct CliOptions {
   /// increase thread utilization.
   #[clap(long, value_parser, default_value_t = 0, help_heading = "THREADING")]
   pub threads: usize,
-  /// Number of tile rows. Must be a power of 2. rav1e may override this based on video resolution.
+  /// Number of tile rows. Use 0 for automatic selection or a power of 2 up to 64.
+  /// rav1e may adjust the count based on frame size and frame rate.
   #[clap(long, value_parser, default_value_t = 0, help_heading = "THREADING")]
   pub tile_rows: usize,
-  /// Number of tile columns. Must be a power of 2. rav1e may override this based on video resolution.
+  /// Number of tile columns. Use 0 for automatic selection or a power of 2 up to 64.
+  /// rav1e may adjust the count based on frame size and frame rate.
   #[clap(long, value_parser, default_value_t = 0, help_heading = "THREADING")]
   pub tile_cols: usize,
-  /// Number of tiles. Tile-cols and tile-rows are overridden
-  /// so that the video has at least this many tiles.
+  /// Target number of tiles. Use 0 for automatic selection. A positive
+  /// target may be rounded up. Cannot be combined with --tile-cols or
+  /// --tile-rows.
   #[clap(
     long,
     value_parser,
