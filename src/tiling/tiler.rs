@@ -122,8 +122,13 @@ impl TilingInfo {
     assert!(tile_cols_log2 >= min_tile_cols_log2);
 
     let min_tile_rows_log2 = min_tiles_log2.saturating_sub(tile_cols_log2);
-    let min_tile_rows_ratelimit_log2 =
-      min_tiles_ratelimit_log2.saturating_sub(tile_cols_log2);
+    // At very high frame rates even the most tile rows the frame allows
+    // can't meet the tile rate limit. Use as many as possible then: the
+    // limit only applies to defined levels, which reject such frame rates
+    // when the configuration is validated.
+    let min_tile_rows_ratelimit_log2 = min_tiles_ratelimit_log2
+      .saturating_sub(tile_cols_log2)
+      .min(max_tile_rows_log2);
     let tile_rows_log2 = tile_rows_log2
       .max(min_tile_rows_log2)
       .clamp(min_tile_rows_ratelimit_log2, max_tile_rows_log2);
@@ -832,6 +837,33 @@ pub mod test {
   #[test]
   fn tile_log2_overflow() {
     assert_eq!(TilingInfo::tile_log2(1, usize::MAX), None);
+  }
+
+  #[test]
+  fn from_target_tiles_huge_frame_rate() {
+    // The tile rate limit can ask for more tile rows than the frame has
+    for frame_rate in [3_000_000., 4_294_967_295., f64::MAX, f64::INFINITY] {
+      for (frame_width, frame_height) in
+        [(16, 16), (352, 288), (1920, 1080), (7680, 4320)]
+      {
+        for sb_size_log2 in [6, 7] {
+          let ti = TilingInfo::from_target_tiles(
+            sb_size_log2,
+            frame_width,
+            frame_height,
+            frame_rate,
+            0,
+            0,
+            false,
+          );
+          assert_eq!(ti.tile_rows_log2, ti.max_tile_rows_log2);
+          assert_eq!(
+            ti.tile_rows_log2,
+            TilingInfo::tile_log2(1, ti.rows).unwrap()
+          );
+        }
+      }
+    }
   }
 
   #[test]
