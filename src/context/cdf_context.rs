@@ -563,17 +563,15 @@ impl fmt::Debug for CDFContext {
 
 macro_rules! symbol_with_update {
   ($self:ident, $w:ident, $s:expr, $cdf:expr) => {
-    let cdf = $self.fc.offset($cdf);
-    $w.symbol_with_update($s, cdf, &mut $self.fc_log, &mut $self.fc);
-    symbol_with_update!($self, $cdf);
-  };
-  ($self:ident, $cdf:expr) => {
+    let cdf = $cdf;
+    // Keep the address for diagnostics without borrowing the CDF across the update.
     #[cfg(feature = "desync_finder")]
-    {
-      let cdf: &[_] = $cdf;
-      if let Some(map) = $self.fc_map.as_ref() {
-        map.lookup(cdf.as_ptr() as usize);
-      }
+    let addr = cdf.as_ptr() as usize;
+    let cdf = $self.fc.offset(cdf);
+    $w.symbol_with_update($s, cdf, &mut $self.fc_log, &mut $self.fc);
+    #[cfg(feature = "desync_finder")]
+    if let Some(map) = $self.fc_map.as_ref() {
+      map.lookup(addr);
     }
   };
 }

@@ -119,8 +119,8 @@ pub struct WriterBase<S> {
   /// The number of bits of data in the current value.
   cnt: i16,
   #[cfg(feature = "desync_finder")]
-  /// Debug enable flag
-  debug: bool,
+  /// Read RAV1E_DEBUG on first use so construction can remain const.
+  debug: Option<bool>,
   /// Extra offset added to `tell()` and `tell_frac()` to approximate costs
   /// of actually coding a symbol
   fake_bits_frac: u32,
@@ -313,18 +313,12 @@ impl<S> WriterBase<S> {
   /// Internal constructor called by the subtypes that implement the
   /// actual encoder and Recorder.
   #[inline]
-  #[cfg(not(feature = "desync_finder"))]
   const fn new(storage: S) -> Self {
-    WriterBase { rng: 0x8000, cnt: -9, fake_bits_frac: 0, s: storage }
-  }
-
-  #[inline]
-  #[cfg(feature = "desync_finder")]
-  fn new(storage: S) -> Self {
     WriterBase {
       rng: 0x8000,
       cnt: -9,
-      debug: std::env::var_os("RAV1E_DEBUG").is_some(),
+      #[cfg(feature = "desync_finder")]
+      debug: None,
       fake_bits_frac: 0,
       s: storage,
     }
@@ -551,7 +545,10 @@ where
   ) {
     #[cfg(feature = "desync_finder")]
     {
-      if self.debug {
+      if *self
+        .debug
+        .get_or_insert_with(|| std::env::var_os("RAV1E_DEBUG").is_some())
+      {
         self.print_backtrace(s);
       }
     }
