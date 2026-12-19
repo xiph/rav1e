@@ -1200,68 +1200,60 @@ pub(crate) mod rust {
     }
   }
 
-  pub(crate) fn filter_edge<T: Pixel>(
-    size: usize, strength: u8, edge: &mut [T],
-  ) {
-    const INTRA_EDGE_KERNEL: [[u32; 5]; 3] =
-      [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-
-    if strength == 0 {
-      return;
+  // Read the original edge in prediction order, starting at the corner.
+  // Left edges are stored bottom-to-top, so write them in reverse order too.
+  // Return the edge and its sample offset: 0 for the borrowed edge,
+  // 1 with the corner prepended, or 2 after upsampling.
+  pub(super) fn prepare_edge<'a, T: Pixel, const LEFT: bool>(
+    edge: &'a [T], corner: T, scratch: &'a mut [MaybeUninit<T>], size: usize,
+    visible: usize, strength: u8, upsample: bool, bit_depth: usize,
+  ) -> (&'a [T], usize) {
+    if strength == 0 && !upsample {
+      return (edge, 0);
     }
-
-    // Copy the edge buffer to avoid predicting from
-    // just-filtered samples.
-    let mut edge_filtered = [MaybeUninit::<T>::uninit(); MAX_TX_SIZE * 4 + 1];
-    let edge_filtered =
-      init_slice_repeat_mut(&mut edge_filtered[..edge.len()], T::zero());
-    edge_filtered.copy_from_slice(&edge[..edge.len()]);
-
-    for i in 1..size {
-      let mut s = 0;
-
-      for j in 0..INTRA_EDGE_KERNEL[0].len() {
-        let k = (i + j).saturating_sub(2).min(size - 1);
-        s += INTRA_EDGE_KERNEL[(strength - 1) as usize][j]
-          * edge[k].to_u32().unwrap();
+    let sample = |i: usize| -> i32 {
+      if i == 0 {
+        corner.into()
+      } else if LEFT {
+        edge[edge.len() - i].into()
+      } else {
+        edge[i - 1].into()
       }
-
-      edge_filtered[i] = T::cast_from((s + 8) >> 4);
-    }
-    edge.copy_from_slice(edge_filtered);
-  }
-
-  pub(crate) fn upsample_edge<T: Pixel>(
-    size: usize, edge: &mut [T], bit_depth: usize,
-  ) {
-    // The input edge should be valid in the -1..size range,
-    // where the -1 index is the top-left edge pixel. Since
-    // negative indices are unsafe in Rust, the caller is
-    // expected to globally offset it by 1, which makes the
-    // input range 0..=size.
-    let mut dup = [MaybeUninit::<T>::uninit(); MAX_TX_SIZE];
-    let dup = init_slice_repeat_mut(&mut dup[..size + 3], T::zero());
-    dup[0] = edge[0];
-    dup[1..=size + 1].copy_from_slice(&edge[0..=size]);
-    dup[size + 2] = edge[size];
-
-    // Past here the edge is being filtered, and its
-    // effective range is shifted from -1..size to
-    // -2..2*size-1. Again, because this is safe Rust,
-    // we cannot use negative indices, and the actual range
-    // will be 0..=2*size. The caller is expected to adjust
-    // its indices on receipt of the filtered edge.
-    edge[0] = dup[0];
-
-    for i in 0..size {
-      let mut s = -dup[i].to_i32().unwrap()
-        + (9 * dup[i + 1].to_i32().unwrap())
-        + (9 * dup[i + 2].to_i32().unwrap())
-        - dup[i + 3].to_i32().unwrap();
-      s = ((s + 8) / 16).clamp(0, (1 << bit_depth) - 1);
-
-      edge[2 * i + 1] = T::cast_from(s);
-      edge[2 * i + 2] = dup[i + 2];
+    };
+    let last = size << (upsample as usize);
+    let dst = init_slice_repeat_mut(&mut scratch[..=last], T::zero());
+    let mut store = |i: usize, pixel: T| {
+      dst[if LEFT { last - i } else { i }] = pixel;
+    };
+    store(0, corner);
+    if upsample {
+      // The size and angle ranges for filtering and upsampling are disjoint.
+      debug_assert_eq!(strength, 0);
+      for i in 0..size {
+        let s =
+          -sample(i.saturating_sub(1)) + 9 * sample(i) + 9 * sample(i + 1)
+            - sample((i + 2).min(size));
+        let interpolated = ((s + 8) / 16).clamp(0, (1 << bit_depth) - 1);
+        store(2 * i + 1, T::cast_from(interpolated));
+        store(2 * i + 2, T::cast_from(sample(i + 1)));
+      }
+      (dst, 2)
+    } else {
+      const KERNEL: [[i32; 5]; 3] =
+        [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+      let weights = KERNEL[(strength - 1) as usize];
+      for i in 1..=visible {
+        let mut sum = 0;
+        for (j, weight) in weights.iter().enumerate() {
+          sum += weight * sample((i + j).saturating_sub(2).min(visible));
+        }
+        store(i, T::cast_from((sum + 8) >> 4));
+      }
+      // Preserve the existing extension beyond the visible part of the frame.
+      for i in visible + 1..=size {
+        store(i, T::cast_from(sample(i)));
+      }
+      (dst, 1)
     }
   }
 
@@ -1308,94 +1300,50 @@ pub(crate) mod rust {
     let max_x = output.plane_cfg.width as isize - 1;
     let max_y = output.plane_cfg.height as isize - 1;
 
-    let mut upsample_above = false;
-    let mut upsample_left = false;
-
     let mut above_edge: &[T] = above;
     let mut left_edge: &[T] = left;
     let top_left_edge: T = top_left[0];
 
-    let enable_edge_filter = ief_params.is_some();
-
-    // Initialize above and left edge buffers of the largest possible needed size if upsampled
-    // The first value is the top left pixel, also mutable and indexed at -1 in the spec
+    let mut offset_above = 0;
+    let mut offset_left = 0;
     let mut above_filtered = [MaybeUninit::<T>::uninit(); MAX_TX_SIZE * 4 + 1];
-    let above_filtered = init_slice_repeat_mut(
-      &mut above_filtered[..=(width + height) * 2],
-      T::zero(),
-    );
     let mut left_filtered = [MaybeUninit::<T>::uninit(); MAX_TX_SIZE * 4 + 1];
-    let left_filtered = init_slice_repeat_mut(
-      &mut left_filtered[..=(width + height) * 2],
-      T::zero(),
-    );
-
-    if enable_edge_filter {
-      let above_len = above.len().min(above_filtered.len() - 1);
-      let left_len = left.len().min(left_filtered.len() - 1);
-      above_filtered[1..=above_len].clone_from_slice(&above[..above_len]);
-      for i in 1..=left_len {
-        left_filtered[i] = left[left.len() - i];
-      }
-
-      let smooth_filter = ief_params.unwrap().use_smooth_filter();
-
-      if p_angle != 90 && p_angle != 180 {
-        above_filtered[0] = top_left_edge;
-        left_filtered[0] = top_left_edge;
-
-        let num_px = (
-          width.min((max_x - output.rect().x + 1).try_into().unwrap())
-            + if p_angle < 90 { height } else { 0 }
-            + 1, // above
-          height.min((max_y - output.rect().y + 1).try_into().unwrap())
-            + if p_angle > 180 { width } else { 0 }
-            + 1, // left
+    if let Some(params) = ief_params {
+      let smooth = params.use_smooth_filter();
+      if p_angle < 180 {
+        let delta = p_angle as isize - 90;
+        let extra = if p_angle < 90 { height } else { 0 };
+        let visible =
+          width.min((max_x - output.rect().x + 1).try_into().unwrap());
+        let upsample_above = select_ief_upsample(width, height, smooth, delta);
+        (above_edge, offset_above) = prepare_edge::<T, false>(
+          above,
+          top_left_edge,
+          &mut above_filtered,
+          width + extra,
+          visible + extra,
+          select_ief_strength(width, height, smooth, delta),
+          upsample_above,
+          bit_depth,
         );
-
-        let filter_strength = select_ief_strength(
-          width,
-          height,
-          smooth_filter,
-          p_angle as isize - 90,
+      }
+      if p_angle > 90 {
+        let delta = p_angle as isize - 180;
+        let extra = if p_angle > 180 { width } else { 0 };
+        let visible =
+          height.min((max_y - output.rect().y + 1).try_into().unwrap());
+        let upsample_left = select_ief_upsample(width, height, smooth, delta);
+        (left_edge, offset_left) = prepare_edge::<T, true>(
+          left,
+          top_left_edge,
+          &mut left_filtered,
+          height + extra,
+          visible + extra,
+          select_ief_strength(width, height, smooth, delta),
+          upsample_left,
+          bit_depth,
         );
-        filter_edge(num_px.0, filter_strength, above_filtered);
-        let filter_strength = select_ief_strength(
-          width,
-          height,
-          smooth_filter,
-          p_angle as isize - 180,
-        );
-        filter_edge(num_px.1, filter_strength, left_filtered);
       }
-
-      let num_px = (
-        width + if p_angle < 90 { height } else { 0 }, // above
-        height + if p_angle > 180 { width } else { 0 }, // left
-      );
-
-      upsample_above = select_ief_upsample(
-        width,
-        height,
-        smooth_filter,
-        p_angle as isize - 90,
-      );
-      if upsample_above {
-        upsample_edge(num_px.0, above_filtered, bit_depth);
-      }
-      upsample_left = select_ief_upsample(
-        width,
-        height,
-        smooth_filter,
-        p_angle as isize - 180,
-      );
-      if upsample_left {
-        upsample_edge(num_px.1, left_filtered, bit_depth);
-      }
-
-      left_filtered.reverse();
-      above_edge = above_filtered;
-      left_edge = left_filtered;
     }
 
     let dx = if p_angle < 90 {
@@ -1416,10 +1364,8 @@ pub(crate) mod rust {
 
     // edge buffer index offsets applied due to the fact
     // that we cannot safely use negative indices in Rust
-    let upsample_above = upsample_above as usize;
-    let upsample_left = upsample_left as usize;
-    let offset_above = (enable_edge_filter as usize) << upsample_above;
-    let offset_left = (enable_edge_filter as usize) << upsample_left;
+    let upsample_above = usize::from(offset_above == 2);
+    let upsample_left = usize::from(offset_left == 2);
 
     if p_angle < 90 {
       for i in 0..height {
@@ -1449,7 +1395,7 @@ pub(crate) mod rust {
           let base = idx >> (6 - upsample_above);
           if base >= -(1 << upsample_above) {
             let shift = (((idx << upsample_above) >> 1) & 31) as i32;
-            let a: i32 = if !enable_edge_filter && base < 0 {
+            let a: i32 = if offset_above == 0 && base < 0 {
               top_left_edge
             } else {
               above_edge[(base + offset_above as isize) as usize]
@@ -1465,7 +1411,7 @@ pub(crate) mod rust {
             let base = idx >> (6 - upsample_left);
             let shift = (((idx << upsample_left) >> 1) & 31) as i32;
             let l = left_edge.len() - 1;
-            let a: i32 = if !enable_edge_filter && base < 0 {
+            let a: i32 = if offset_left == 0 && base < 0 {
               top_left_edge
             } else if (base + offset_left as isize) == -2 {
               left_edge[0]
@@ -1510,6 +1456,31 @@ mod test {
   use super::*;
   use crate::predict::rust::*;
   use num_traits::*;
+
+  #[test]
+  fn directional_edge_order() {
+    let above = [20u8, 40, 60, 80];
+    let left = [80u8, 60, 40, 20];
+    let mut scratch = [MaybeUninit::uninit(); 9];
+    let (raw, offset) =
+      prepare_edge::<_, false>(&above, 10, &mut scratch, 4, 4, 0, false, 8);
+    assert_eq!(offset, 0);
+    assert!(std::ptr::eq(raw, &above[..]));
+
+    // Only the first three samples are visible. Keep the extension intact.
+    let (filtered, offset) =
+      prepare_edge::<_, true>(&left, 10, &mut scratch, 4, 3, 1, false, 8);
+    assert_eq!(offset, 1);
+    assert_eq!(filtered, &[80, 55, 40, 23, 10]);
+
+    let (upsampled, offset) =
+      prepare_edge::<_, false>(&above, 10, &mut scratch, 4, 4, 0, true, 8);
+    assert_eq!(offset, 2);
+    assert_eq!(upsampled, &[10, 14, 20, 29, 40, 50, 60, 71, 80]);
+    let (reversed, _) =
+      prepare_edge::<_, true>(&left, 10, &mut scratch, 4, 4, 0, true, 8);
+    assert_eq!(reversed, &[80, 71, 60, 50, 40, 29, 20, 14, 10]);
+  }
 
   #[test]
   fn pred_matches_u8() {
