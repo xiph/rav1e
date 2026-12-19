@@ -1429,9 +1429,17 @@ fn get_subpel_mv_rd<T: Pixel>(
     TileRect { x: 0, y: 0, width: tmp_width, height: tmp_height };
 
   PredictionMode::NEWMV.predict_inter_single(
-    fi, tile_rect, 0, po, tmp_region,
+    fi,
+    tile_rect,
+    0,
+    po,
+    tmp_region,
     // motion comp's w & h on edges can be different than distortion's
-    tmp_width, tmp_height, ref_frame, cand_mv,
+    tmp_width,
+    tmp_height,
+    ref_frame,
+    cand_mv,
+    fi.default_filter,
   );
   let plane_ref = tmp_region.as_const();
   compute_mv_rd(

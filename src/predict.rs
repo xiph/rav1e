@@ -304,12 +304,12 @@ impl PredictionMode {
   pub fn predict_inter_single<T: Pixel>(
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frame: RefType, mv: MotionVector,
+    height: usize, ref_frame: RefType, mv: MotionVector, filter: FilterMode,
   ) {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
+    let mode = filter;
 
     if let Some(ref rec) =
       fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
@@ -340,12 +340,12 @@ impl PredictionMode {
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    buffer: &mut InterCompoundBuffers,
+    buffer: &mut InterCompoundBuffers, filter: FilterMode,
   ) {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
+    let mode = filter;
 
     for i in 0..2 {
       if let Some(ref rec) =
@@ -387,7 +387,7 @@ impl PredictionMode {
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    compound_buffer: &mut InterCompoundBuffers,
+    compound_buffer: &mut InterCompoundBuffers, filter: FilterMode,
   ) {
     let is_compound = ref_frames[1] != RefType::INTRA_FRAME
       && ref_frames[1] != RefType::NONE_FRAME;
@@ -403,6 +403,7 @@ impl PredictionMode {
         height,
         ref_frames[0],
         mvs[0],
+        filter,
       )
     } else {
       self.predict_inter_compound(
@@ -416,6 +417,7 @@ impl PredictionMode {
         ref_frames,
         mvs,
         compound_buffer,
+        filter,
       );
     }
   }

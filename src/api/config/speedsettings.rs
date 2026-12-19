@@ -105,6 +105,7 @@ impl Default for SpeedSettings {
         include_near_mvs: true,
         use_satd_subpel: true,
         me_allow_full_search: true,
+        interp_filter_search: true,
       },
     }
   }
@@ -258,6 +259,12 @@ pub struct MotionSpeedSettings {
   /// Enable full search in some parts of motion estimation. Allowing full
   /// search is slower.
   pub me_allow_full_search: bool,
+
+  /// Search the subpel interpolation filter (regular, smooth or sharp) per
+  /// block instead of always using the regular filter.
+  ///
+  /// Enabled is slower.
+  pub interp_filter_search: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

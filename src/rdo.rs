@@ -24,11 +24,14 @@ use crate::deblock::*;
 use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
-use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
+use crate::encoder::{
+  effective_interp_filter, needs_interp_filter, FrameInvariants,
+  IMPORTANCE_BLOCK_SIZE,
+};
 use crate::frame::*;
 use crate::header::ReferenceMode;
 use crate::lrf::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::me::estimate_motion;
 use crate::me::MVSamplingMode;
 use crate::me::MotionSearchResult;
@@ -96,6 +99,7 @@ pub struct PartitionParameters {
   pub angle_delta: AngleDelta,
   pub ref_frames: [RefType; 2],
   pub mvs: [MotionVector; 2],
+  pub interp_filter: FilterMode,
   pub skip: bool,
   pub has_coeff: bool,
   pub tx_size: TxSize,
@@ -115,6 +119,7 @@ impl Default for PartitionParameters {
       angle_delta: AngleDelta::default(),
       ref_frames: [RefType::INTRA_FRAME, RefType::NONE_FRAME],
       mvs: [MotionVector::default(); 2],
+      interp_filter: FilterMode::REGULAR,
       skip: false,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
@@ -821,7 +826,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   mvs: [MotionVector; 2], ref_frames: [RefType; 2],
   mode_set_chroma: &[PredictionMode], luma_mode_is_intra: bool,
   mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
-  angle_delta: AngleDelta,
+  angle_delta: AngleDelta, interp_filter: FilterMode,
 ) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
@@ -891,6 +896,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           angle_delta,
           ref_frames,
           mvs,
+          interp_filter,
           bsize,
           tile_bo,
           skip,
@@ -929,6 +935,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.angle_delta = angle_delta;
           best.ref_frames = ref_frames;
           best.mvs = mvs;
+          best.interp_filter = interp_filter;
           best.skip = skip;
           best.has_coeff = has_coeff;
           best.tx_size = tx_size;
@@ -1061,6 +1068,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           angle_delta,
           best.ref_frames,
           best.mvs,
+          best.interp_filter,
           bsize,
           tile_bo,
           best.skip,
@@ -1096,6 +1104,17 @@ pub fn rdo_mode_decision<T: Pixel>(
   cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, best.ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, best.mvs);
+  cw.bc.blocks.set_interp_filter(
+    tile_bo,
+    bsize,
+    effective_interp_filter(
+      fi,
+      best.pred_mode_luma,
+      bsize,
+      best.ref_frames,
+      best.interp_filter,
+    ),
+  );
 
   assert!(best.rd_cost >= 0_f64);
 
@@ -1108,6 +1127,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     angle_delta: best.angle_delta,
     ref_frames: best.ref_frames,
     mvs: best.mvs,
+    interp_filter: best.interp_filter,
     rd_cost: best.rd_cost,
     skip: best.skip,
     has_coeff: best.has_coeff,
@@ -1336,6 +1356,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         ref_frames_set[i],
         mvs,
         &mut ts.inter_compound_buffers,
+        fi.default_filter,
       );
 
       let plane_org = ts.input_tile.planes[0]
@@ -1362,30 +1383,85 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
   }
 
-  sorted.iter().take(num_modes_rdo).for_each(
-    |&((luma_mode, i), mvs, _satd)| {
-      let mode_set_chroma = ArrayVec::from([luma_mode]);
+  let mut best_idx = None;
+  for (idx, &((luma_mode, i), mvs, _satd)) in
+    sorted.iter().take(num_modes_rdo).enumerate()
+  {
+    let mode_set_chroma = ArrayVec::from([luma_mode]);
+    let prev_rd_cost = best.rd_cost;
 
-      luma_chroma_mode_rdo(
-        luma_mode,
-        fi,
-        bsize,
-        tile_bo,
-        ts,
-        cw,
-        rdo_type,
-        cw_checkpoint,
-        &mut best,
-        mvs,
-        ref_frames_set[i],
-        &mode_set_chroma,
-        false,
-        mode_contexts[i],
-        &mv_stacks[i],
-        AngleDelta::default(),
-      );
-    },
-  );
+    luma_chroma_mode_rdo(
+      luma_mode,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      &mut best,
+      mvs,
+      ref_frames_set[i],
+      &mode_set_chroma,
+      false,
+      mode_contexts[i],
+      &mv_stacks[i],
+      AngleDelta::default(),
+      FilterMode::REGULAR,
+    );
+
+    if best.rd_cost < prev_rd_cost {
+      best_idx = Some(idx);
+    }
+  }
+
+  // Search the remaining subpel interpolation filters for the best mode.
+  if let Some(idx) = best_idx {
+    let ((luma_mode, i), mvs, _satd) = sorted[idx];
+    let ref_frames = ref_frames_set[i];
+    let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+    let (row_mask, col_mask) =
+      if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
+        (7, 7)
+      } else {
+        ((8 << ydec) - 1, (8 << xdec) - 1)
+      };
+    let is_compound =
+      ref_frames[1] != INTRA_FRAME && ref_frames[1] != NONE_FRAME;
+    let num_mvs = if is_compound { 2 } else { 1 };
+    // The filter only changes the prediction for subpel positions
+    let has_subpel_mv = mvs[..num_mvs]
+      .iter()
+      .any(|mv| (mv.row & row_mask) != 0 || (mv.col & col_mask) != 0);
+
+    if fi.is_filter_switchable
+      && has_subpel_mv
+      && needs_interp_filter(fi, luma_mode, bsize, ref_frames)
+    {
+      let mode_set_chroma = ArrayVec::from([luma_mode]);
+      for filter in [FilterMode::SMOOTH, FilterMode::SHARP] {
+        luma_chroma_mode_rdo(
+          luma_mode,
+          fi,
+          bsize,
+          tile_bo,
+          ts,
+          cw,
+          rdo_type,
+          cw_checkpoint,
+          &mut best,
+          mvs,
+          ref_frames,
+          &mode_set_chroma,
+          false,
+          mode_contexts[i],
+          &mv_stacks[i],
+          AngleDelta::default(),
+          filter,
+        );
+      }
+    }
+  }
 
   best
 }
@@ -1532,6 +1608,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       0,
       &ArrayVec::<CandidateMV, 9>::new(),
       AngleDelta::default(),
+      FilterMode::REGULAR,
     );
   });
 
@@ -1566,6 +1643,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           0,
           &mv_stack,
           AngleDelta { y, uv },
+          FilterMode::REGULAR,
         );
       }
       best.angle_delta

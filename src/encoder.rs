@@ -887,7 +887,7 @@ impl<T: Pixel> FrameInvariants<T> {
       refresh_frame_flags: ALL_REF_FRAMES_MASK,
       allow_intrabc: false,
       use_ref_frame_mvs: false,
-      is_filter_switchable: false,
+      is_filter_switchable: config.speed_settings.motion.interp_filter_search,
       is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
       allow_warped_motion: false,
@@ -1671,6 +1671,7 @@ pub fn motion_compensate<T: Pixel>(
   luma_only: bool,
 ) {
   debug_assert!(!luma_mode.is_intra());
+  let filter = cw.bc.blocks[tile_bo].interp_filter;
 
   let PlaneConfig { xdec: u_xdec, ydec: u_ydec, .. } = ts.input.planes[1].cfg;
 
@@ -1734,6 +1735,7 @@ pub fn motion_compensate<T: Pixel>(
           ref_frames,
           mvs,
           compound_buffer,
+          filter,
         );
       } else {
         assert!(u_xdec == 1 && u_ydec == 1);
@@ -1741,12 +1743,15 @@ pub fn motion_compensate<T: Pixel>(
         if bsize == BlockSize::BLOCK_4X4 {
           let mv0 = cw.bc.blocks[tile_bo.with_offset(-1, -1)].mv;
           let rf0 = cw.bc.blocks[tile_bo.with_offset(-1, -1)].ref_frames;
+          let f0 = cw.bc.blocks[tile_bo.with_offset(-1, -1)].interp_filter;
           let mv1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].mv;
           let rf1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].ref_frames;
+          let f1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].interp_filter;
           let po1 = PlaneOffset { x: po.x + 2, y: po.y };
           let area1 = Area::StartingAt { x: po1.x, y: po1.y };
           let mv2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].mv;
           let rf2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].ref_frames;
+          let f2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].interp_filter;
           let po2 = PlaneOffset { x: po.x, y: po.y + 2 };
           let area2 = Area::StartingAt { x: po2.x, y: po2.y };
           let po3 = PlaneOffset { x: po.x + 2, y: po.y + 2 };
@@ -1762,6 +1767,7 @@ pub fn motion_compensate<T: Pixel>(
             rf0,
             mv0,
             compound_buffer,
+            f0,
           );
           luma_mode.predict_inter(
             fi,
@@ -1774,6 +1780,7 @@ pub fn motion_compensate<T: Pixel>(
             rf1,
             mv1,
             compound_buffer,
+            f1,
           );
           luma_mode.predict_inter(
             fi,
@@ -1786,6 +1793,7 @@ pub fn motion_compensate<T: Pixel>(
             rf2,
             mv2,
             compound_buffer,
+            f2,
           );
           luma_mode.predict_inter(
             fi,
@@ -1798,11 +1806,13 @@ pub fn motion_compensate<T: Pixel>(
             ref_frames,
             mvs,
             compound_buffer,
+            filter,
           );
         }
         if bsize == BlockSize::BLOCK_8X4 {
           let mv1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].mv;
           let rf1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].ref_frames;
+          let f1 = cw.bc.blocks[tile_bo.with_offset(0, -1)].interp_filter;
           luma_mode.predict_inter(
             fi,
             tile_rect,
@@ -1814,6 +1824,7 @@ pub fn motion_compensate<T: Pixel>(
             rf1,
             mv1,
             compound_buffer,
+            f1,
           );
           let po3 = PlaneOffset { x: po.x, y: po.y + 2 };
           let area3 = Area::StartingAt { x: po3.x, y: po3.y };
@@ -1828,11 +1839,13 @@ pub fn motion_compensate<T: Pixel>(
             ref_frames,
             mvs,
             compound_buffer,
+            filter,
           );
         }
         if bsize == BlockSize::BLOCK_4X8 {
           let mv2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].mv;
           let rf2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].ref_frames;
+          let f2 = cw.bc.blocks[tile_bo.with_offset(-1, 0)].interp_filter;
           luma_mode.predict_inter(
             fi,
             tile_rect,
@@ -1844,6 +1857,7 @@ pub fn motion_compensate<T: Pixel>(
             rf2,
             mv2,
             compound_buffer,
+            f2,
           );
           let po3 = PlaneOffset { x: po.x + 2, y: po.y };
           let area3 = Area::StartingAt { x: po3.x, y: po3.y };
@@ -1858,6 +1872,7 @@ pub fn motion_compensate<T: Pixel>(
             ref_frames,
             mvs,
             compound_buffer,
+            filter,
           );
         }
       }
@@ -1873,6 +1888,7 @@ pub fn motion_compensate<T: Pixel>(
         ref_frames,
         mvs,
         compound_buffer,
+        filter,
       );
     }
   }
@@ -1929,6 +1945,49 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
   cw.bc.cdef_coded
 }
 
+/// Returns whether the `interp_filter` symbol is coded for an inter block
+/// (`needs_interp_filter()` in the AV1 specification).
+///
+/// rav1e never enables `skip_mode` or local warped motion, so only the
+/// global motion cases need to be considered.
+pub fn needs_interp_filter<T: Pixel>(
+  fi: &FrameInvariants<T>, luma_mode: PredictionMode, bsize: BlockSize,
+  ref_frames: [RefType; 2],
+) -> bool {
+  let large = bsize.width().min(bsize.height()) >= 8;
+  let is_translation = |r: RefType| {
+    fi.globalmv_transformation_type[r.to_index()] == GlobalMVMode::TRANSLATION
+  };
+  match luma_mode {
+    PredictionMode::GLOBALMV if large => is_translation(ref_frames[0]),
+    PredictionMode::GLOBAL_GLOBALMV if large => {
+      is_translation(ref_frames[0]) || is_translation(ref_frames[1])
+    }
+    _ => true,
+  }
+}
+
+/// Returns the interpolation filter that a decoder will use for a block,
+/// given the filter the encoder would like to use.
+///
+/// If the filter is not switchable at frame level the frame default is
+/// used, and if the block does not code the filter it is implied to be
+/// [`FilterMode::REGULAR`].
+pub fn effective_interp_filter<T: Pixel>(
+  fi: &FrameInvariants<T>, luma_mode: PredictionMode, bsize: BlockSize,
+  ref_frames: [RefType; 2], interp_filter: FilterMode,
+) -> FilterMode {
+  if !fi.is_filter_switchable {
+    fi.default_filter
+  } else if luma_mode.is_intra()
+    || !needs_interp_filter(fi, luma_mode, bsize, ref_frames)
+  {
+    FilterMode::REGULAR
+  } else {
+    interp_filter
+  }
+}
+
 /// # Panics
 ///
 /// - If chroma and luma do not match for inter modes
@@ -1938,10 +1997,10 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
-  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
-  rdo_type: RDOType, need_recon_pixel: bool,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], interp_filter: FilterMode,
+  bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams,
+  tx_size: TxSize, tx_type: TxType, mode_context: usize,
+  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let planes =
@@ -1970,6 +2029,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
+  let interp_filter =
+    effective_interp_filter(fi, luma_mode, bsize, ref_frames, interp_filter);
+  cw.bc.blocks.set_interp_filter(tile_bo, bsize, interp_filter);
 
   //write_q_deltas();
   if cw.bc.code_deltas
@@ -2078,6 +2140,12 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
           assert_eq!(mvs[0].row, mv_stack[0].this_mv.row);
           assert_eq!(mvs[0].col, mv_stack[0].this_mv.col);
         }
+      }
+
+      if fi.is_filter_switchable
+        && needs_interp_filter(fi, luma_mode, bsize, ref_frames)
+      {
+        cw.write_interp_filter(w, tile_bo, ref_frames, interp_filter);
       }
     } else {
       cw.write_intra_mode(w, bsize, luma_mode);
@@ -2616,6 +2684,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     mode_decision.angle_delta,
     ref_frames,
     mvs,
+    mode_decision.interp_filter,
     bsize,
     tile_bo,
     skip,
@@ -3134,6 +3203,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         part_decision.angle_delta,
         ref_frames,
         mvs,
+        part_decision.interp_filter,
         bsize,
         tile_bo,
         skip,
