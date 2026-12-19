@@ -795,7 +795,6 @@ pub static default_comp_mode_cdf: [[u16; 2]; COMP_INTER_CONTEXTS] =
 pub static default_comp_ref_type_cdf: [[u16; 2]; COMP_REF_TYPE_CONTEXTS] =
   cdf_2d([[1198], [2070], [9166], [7499], [22475]]);
 
-#[allow(unused)]
 pub static default_uni_comp_ref_cdf: [[[u16; 2]; UNIDIR_COMP_REFS - 1];
   UNI_COMP_REF_CONTEXTS] = cdf_3d([
   [[5284], [3865], [3128]],

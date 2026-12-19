@@ -334,6 +334,10 @@ impl fmt::Display for EncoderConfig {
         self.speed_settings.motion.include_near_mvs.to_string(),
       ),
       (
+        "unidir_compound",
+        self.speed_settings.motion.unidir_compound.to_string(),
+      ),
+      (
         "use_satd_subpel",
         self.speed_settings.motion.use_satd_subpel.to_string(),
       ),

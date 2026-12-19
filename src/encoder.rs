@@ -1093,7 +1093,12 @@ impl<T: Pixel> FrameInvariants<T> {
 
     fi.set_ref_frame_sign_bias();
 
-    fi.reference_mode = if inter_cfg.multiref && fi.idx_in_group_output != 0 {
+    // Frames without backward references can still use compound prediction
+    // from two past frames
+    fi.reference_mode = if inter_cfg.multiref
+      && (fi.idx_in_group_output != 0
+        || fi.config.speed_settings.motion.unidir_compound)
+    {
       ReferenceMode::SELECT
     } else {
       ReferenceMode::SINGLE

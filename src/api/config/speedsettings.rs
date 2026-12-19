@@ -103,6 +103,7 @@ impl Default for SpeedSettings {
       },
       motion: MotionSpeedSettings {
         include_near_mvs: true,
+        unidir_compound: true,
         use_satd_subpel: true,
         me_allow_full_search: true,
       },
@@ -254,6 +255,13 @@ pub struct MotionSpeedSettings {
   ///
   /// Enabled is slower.
   pub include_near_mvs: bool,
+
+  /// Search compound prediction from two references on the same side, such
+  /// as `LAST` and `LAST2`. In frames without backward references, this
+  /// enables compound prediction.
+  ///
+  /// Enabled is slower.
+  pub unidir_compound: bool,
 
   /// Enable full search in some parts of motion estimation. Allowing full
   /// search is slower.
