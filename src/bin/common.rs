@@ -173,7 +173,7 @@ pub struct CliOptions {
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub rdo_lookahead_frames: Option<usize>,
   /// Quality tuning
-  #[clap(long, value_parser, default_value_t = Tune::Psychovisual, help_heading = "ENCODE SETTINGS")]
+  #[clap(long, value_parser, default_value_t = Tune::Psychovisual, help_heading = "ENCODE SETTINGS", long_help = format!("Quality tuning\n\n[possible values: {}]", Tune::variants().join(", ")))]
   pub tune: Tune,
   /// Still picture mode
   #[clap(long, help_heading = "ENCODE SETTINGS")]
@@ -203,16 +203,16 @@ pub struct CliOptions {
   pub high_bitdepth: bool,
 
   /// Pixel range
-  #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
+  #[clap(long, value_parser, help_heading = "VIDEO METADATA", long_help = format!("Pixel range\n\n[possible values: {}]", PixelRange::variants().join(", ")))]
   pub range: Option<PixelRange>,
   /// Color primaries used to describe color parameters
-  #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
+  #[clap(long, value_parser, help_heading = "VIDEO METADATA", long_help = format!("Color primaries used to describe color parameters\n\n[possible values: {}]", ColorPrimaries::variants().join(", ")))]
   pub primaries: Option<ColorPrimaries>,
   /// Transfer characteristics used to describe color parameters
-  #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
+  #[clap(long, value_parser, help_heading = "VIDEO METADATA", long_help = format!("Transfer characteristics used to describe color parameters\n\n[possible values: {}]", TransferCharacteristics::variants().join(", ")))]
   pub transfer: Option<TransferCharacteristics>,
   /// Matrix coefficients used to describe color parameters
-  #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
+  #[clap(long, value_parser, help_heading = "VIDEO METADATA", long_help = format!("Matrix coefficients used to describe color parameters\n\n[possible values: {}]", MatrixCoefficients::variants().join(", ")))]
   pub matrix: Option<MatrixCoefficients>,
   /// Mastering display primaries in the form of G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)
   #[clap(long, help_heading = "VIDEO METADATA")]
