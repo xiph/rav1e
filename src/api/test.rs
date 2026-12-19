@@ -2177,6 +2177,37 @@ fn log_q_exp_overflow() {
 }
 
 #[test]
+fn guess_frame_subtypes_beyond_lookahead() {
+  use crate::api::internal::ContextInner;
+  use crate::rate::FRAME_NSUBTYPES;
+
+  let estimate = |low_latency, keyint, delay| {
+    let enc = EncoderConfig {
+      width: 16,
+      height: 16,
+      low_latency,
+      max_key_frame_interval: keyint,
+      ..Default::default()
+    };
+    let ctx = ContextInner::<u8>::new(&enc);
+    let mut counts = [0; FRAME_NSUBTYPES + 1];
+    let totals = ctx.guess_frame_subtypes(&mut counts, delay);
+    (totals, counts)
+  };
+
+  // One keyframe and three complete groups. Two more temporal units
+  // include both hidden frames and one show-existing frame.
+  assert_eq!(estimate(false, 240, 13), ((13, 13), [1, 3, 3, 6, 6]));
+  assert_eq!(estimate(false, 240, 15), ((16, 15), [1, 4, 4, 7, 7]));
+  // Stop at the last keyframe even when the reservoir extends past it.
+  assert_eq!(estimate(false, 13, 21), ((13, 13), [1, 3, 3, 6, 6]));
+  assert_eq!(
+    estimate(true, 200_000, 131_072),
+    ((131_072, 131_072), [1, 131_071, 0, 0, 0])
+  );
+}
+
+#[test]
 fn guess_frame_subtypes_assert() {
   let enc = EncoderConfig {
     width: 16,
