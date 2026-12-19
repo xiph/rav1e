@@ -702,6 +702,16 @@ pub fn get_intra_edges<'a, T: Pixel>(
         enable_intra_edge_filter && p_angle > 90 && p_angle < 180;
     }
 
+    // Filter intra uses the top-left, above and left neighbors, unfiltered
+    if let IntraParam::FilterIntra(_) = intra_param {
+      needs_left = true;
+      needs_topleft = true;
+      needs_top = true;
+      needs_topright = false;
+      needs_bottomleft = false;
+      needs_topleft_filter = false;
+    }
+
     let rect_w =
       dst.rect().width.min(dst.plane_cfg.width - dst.rect().x as usize);
     let rect_h =

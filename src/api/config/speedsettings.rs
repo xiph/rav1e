@@ -100,6 +100,7 @@ impl Default for SpeedSettings {
       prediction: PredictionSpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
+        filter_intra: true,
       },
       motion: MotionSpeedSettings {
         include_near_mvs: true,
@@ -271,6 +272,11 @@ pub struct PredictionSpeedSettings {
 
   /// Use fine directional intra prediction
   pub fine_directional_intra: bool,
+
+  /// Search filter intra modes for luma blocks up to 32x32.
+  ///
+  /// Enabled is slower.
+  pub filter_intra: bool,
 }
 
 /// Range of block sizes to use.

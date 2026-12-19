@@ -330,6 +330,10 @@ impl fmt::Display for EncoderConfig {
         self.speed_settings.prediction.fine_directional_intra.to_string(),
       ),
       (
+        "filter_intra",
+        self.speed_settings.prediction.filter_intra.to_string(),
+      ),
+      (
         "include_near_mvs",
         self.speed_settings.motion.include_near_mvs.to_string(),
       ),
