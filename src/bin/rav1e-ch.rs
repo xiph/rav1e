@@ -552,7 +552,8 @@ fn run() -> Result<(), error::CliError> {
 
   let progress = ProgressInfo::new(
     Rational { num: video_info.time_base.den, den: video_info.time_base.num },
-    if cli.limit == 0 { None } else { Some(cli.limit) },
+    cli.limit,
+    decoder::y4m::estimate_frames(&y4m_dec, cli.input_bytes, cli.skip),
     cli.metrics_enabled,
   );
 

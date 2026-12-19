@@ -77,6 +77,7 @@ pub struct ProgressInfo {
   frame_rate: Rational,
   // The length of the whole video, in frames, if known
   total_frames: Option<usize>,
+  estimated_total: bool,
   // The time the encode was started
   time_started: Instant,
   // List of frames encoded so far
@@ -92,14 +93,15 @@ pub struct ProgressInfo {
 
 impl ProgressInfo {
   pub fn new(
-    frame_rate: Rational, total_frames: Option<usize>,
+    frame_rate: Rational, limit: usize, estimate: Option<usize>,
     metrics_enabled: MetricsEnabled,
   ) -> Self {
     Self {
       frame_rate,
-      total_frames,
+      total_frames: if limit == 0 { estimate } else { Some(limit) },
+      estimated_total: limit == 0 && estimate.is_some(),
       time_started: Instant::now(),
-      frame_info: Vec::with_capacity(total_frames.unwrap_or_default()),
+      frame_info: Vec::with_capacity(limit),
       encoded_size: 0,
       metrics_enabled,
     }
@@ -108,6 +110,12 @@ impl ProgressInfo {
   pub fn add_frame(&mut self, frame: FrameSummary) {
     self.encoded_size += frame.size;
     self.frame_info.push(frame);
+    // Stop displaying an estimate if the file has grown beyond it.
+    if self.estimated_total
+      && self.total_frames.is_some_and(|n| self.frames_encoded() > n)
+    {
+      self.total_frames = None;
+    }
   }
 
   pub fn frames_encoded(&self) -> usize {
@@ -135,7 +143,10 @@ impl ProgressInfo {
   pub fn estimated_size(&self) -> usize {
     self
       .total_frames
-      .map(|frames| self.encoded_size * frames / self.frames_encoded())
+      .map(|frames| {
+        (self.encoded_size as f64 * frames as f64
+          / self.frames_encoded().max(1) as f64) as usize
+      })
       .unwrap_or_default()
   }
 
@@ -144,7 +155,8 @@ impl ProgressInfo {
     self
       .total_frames
       .map(|frames| {
-        (frames - self.frames_encoded()) as f64 / self.encoding_fps()
+        frames.saturating_sub(self.frames_encoded()) as f64
+          / self.encoding_fps()
       })
       .unwrap_or_default() as u64
   }
@@ -674,8 +686,9 @@ impl fmt::Display for ProgressInfo {
     if let Some(total_frames) = self.total_frames {
       write!(
         f,
-        "encoded {}/{} frames, {:.3} fps, {:.2} Kb/s, est: {}, {:.2} MB, elapsed: {}",
+        "encoded {}/{}{} frames, {:.3} fps, {:.2} Kb/s, est: {}, {:.2} MB, elapsed: {}",
         self.frames_encoded(),
+        if self.estimated_total { "~" } else { "" },
         total_frames,
         self.encoding_fps(),
         self.bitrate() as f64 / 1000f64,
