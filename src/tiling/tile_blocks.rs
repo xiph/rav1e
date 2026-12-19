@@ -8,7 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::context::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::partition::*;
 use crate::predict::PredictionMode;
 use crate::transform::*;
@@ -274,6 +274,13 @@ impl TileBlocksMut<'_> {
     &mut self, bo: TileBlockOffset, bsize: BlockSize, mvs: [MotionVector; 2],
   ) {
     self.for_each(bo, bsize, |block| block.mv = mvs);
+  }
+
+  #[inline(always)]
+  pub fn set_interp_filter(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, filter: FilterMode,
+  ) {
+    self.for_each(bo, bsize, |block| block.interp_filter = filter);
   }
 
   #[inline(always)]

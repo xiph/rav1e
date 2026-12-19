@@ -11,6 +11,7 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+use crate::mc::FilterMode;
 use crate::predict::PredictionMode;
 
 pub const MAX_PLANES: usize = 3;
@@ -168,6 +169,8 @@ pub struct Block {
   pub skip: bool,
   pub ref_frames: [RefType; 2],
   pub mv: [MotionVector; 2],
+  /// Subpel interpolation filter used for inter prediction of this block.
+  pub interp_filter: FilterMode,
   // note: indexes are reflist index, NOT the same as libaom
   pub neighbors_ref_counts: [u8; INTER_REFS_PER_FRAME],
   pub cdef_index: u8,
@@ -199,6 +202,7 @@ impl Default for Block {
       skip: false,
       ref_frames: [INTRA_FRAME; 2],
       mv: [MotionVector::default(); 2],
+      interp_filter: FilterMode::REGULAR,
       neighbors_ref_counts: [0; INTER_REFS_PER_FRAME],
       cdef_index: 0,
       bsize: BLOCK_64X64,
@@ -1720,6 +1724,58 @@ impl ContextWriter<'_> {
   ) {
     let cdf = &self.fc.drl_cdfs[ctx];
     symbol_with_update!(self, w, drl_mode as u32, cdf);
+  }
+
+  /// Returns the context for the `interp_filter` symbol of an inter block
+  /// with the given reference frames (AV1 spec, section 8.3.2).
+  ///
+  /// rav1e does not enable dual filter, so only direction 0 is coded.
+  pub fn get_interp_filter_ctx(
+    &self, bo: TileBlockOffset, ref_frames: [RefType; 2],
+  ) -> usize {
+    // Neighbors that do not use the same first reference frame, or are
+    // unavailable, are of "type" SWITCHABLE_FILTERS.
+    let neighbor_type = |b: &Block| -> usize {
+      if b.ref_frames[0] == ref_frames[0] || b.ref_frames[1] == ref_frames[0] {
+        b.interp_filter as usize
+      } else {
+        SWITCHABLE_FILTERS
+      }
+    };
+    let left_type = if bo.0.x > 0 {
+      neighbor_type(self.bc.blocks.left_of(bo))
+    } else {
+      SWITCHABLE_FILTERS
+    };
+    let above_type = if bo.0.y > 0 {
+      neighbor_type(self.bc.blocks.above_of(bo))
+    } else {
+      SWITCHABLE_FILTERS
+    };
+
+    let is_compound =
+      ref_frames[1] != INTRA_FRAME && ref_frames[1] != NONE_FRAME;
+    let ctx = usize::from(is_compound) * 4;
+    ctx
+      + if left_type == above_type {
+        left_type
+      } else if left_type == SWITCHABLE_FILTERS {
+        above_type
+      } else if above_type == SWITCHABLE_FILTERS {
+        left_type
+      } else {
+        SWITCHABLE_FILTERS
+      }
+  }
+
+  pub fn write_interp_filter<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, ref_frames: [RefType; 2],
+    filter: FilterMode,
+  ) {
+    debug_assert!((filter as usize) < SWITCHABLE_FILTERS);
+    let ctx = self.get_interp_filter_ctx(bo, ref_frames);
+    let cdf = &self.fc.switchable_interp_cdf[ctx];
+    symbol_with_update!(self, w, filter as u32, cdf);
   }
 
   /// # Panics
