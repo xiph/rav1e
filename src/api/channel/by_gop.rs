@@ -19,8 +19,8 @@ use crate::frame::*;
 use crate::util::Pixel;
 use av_scenechange::SceneChangeDetector;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::thread;
 
 struct SubGop<T: Pixel> {
   frames: Vec<Arc<Frame<T>>>,
@@ -114,23 +114,20 @@ struct WorkLoad<T: Pixel> {
 
 struct WorkerPoolSend<T: Pixel> {
   recv_workers: Receiver<Sender<Option<WorkLoad<T>>>>,
-  send_reassemble: Sender<(usize, Receiver<Packet<T>>)>,
-  count: usize,
+  send_reassemble: Sender<Receiver<Packet<T>>>,
 }
 
 impl<T: Pixel> WorkerPoolSend<T> {
-  fn get_worker(&mut self) -> Option<Sender<SubGop<T>>> {
+  fn get_worker(&self) -> Option<Sender<SubGop<T>>> {
     self.recv_workers.recv().ok().map(|sender| {
       let (s_send, s_recv) = unbounded();
       let (send, recv) = unbounded();
 
-      let _ = self.send_reassemble.send((self.count, recv));
+      let _ = self.send_reassemble.send(recv);
 
       let wl = WorkLoad { s_recv, send };
 
       let _ = sender.send(Some(wl));
-
-      self.count += 1;
 
       s_send
     })
@@ -138,7 +135,7 @@ impl<T: Pixel> WorkerPoolSend<T> {
 }
 
 struct WorkerPoolRecv<T: Pixel> {
-  recv_reassemble: Receiver<(usize, Receiver<Packet<T>>)>,
+  recv_reassemble: Receiver<Receiver<Packet<T>>>,
   recv_workers: Receiver<Sender<Option<WorkLoad<T>>>>,
 }
 
@@ -151,8 +148,8 @@ impl<T: Pixel> WorkerPoolRecv<T> {
   }
 }
 
-fn workerpool<T: Pixel>(
-  s: &rayon::ScopeFifo, workers: usize, mut cfg: Config,
+fn workerpool<'scope, T: Pixel>(
+  s: &'scope thread::Scope<'scope, '_>, workers: usize, mut cfg: Config,
 ) -> (WorkerPoolSend<T>, WorkerPoolRecv<T>) {
   let (send_workers, recv_workers) = bounded(workers);
   let (send_reassemble, recv_reassemble) = unbounded();
@@ -166,15 +163,15 @@ fn workerpool<T: Pixel>(
     let send_back = send_workers.clone();
 
     let cfg = cfg.clone();
-    s.spawn_fifo(move |_| {
+    s.spawn(move || {
       for wl in recv_workload.iter() {
         match wl {
           Some(wl) => {
-            let mut inner = cfg.new_inner().unwrap();
+            let mut ctx = cfg.new_context().unwrap();
             for s in wl.s_recv.iter() {
               for f in s.frames {
-                while !inner.needs_more_fi_lookahead() {
-                  let r = inner.receive_packet();
+                while !ctx.inner.needs_more_fi_lookahead() {
+                  let r = ctx.receive_packet();
                   match r {
                     Ok(p) => {
                       wl.send.send(p).unwrap();
@@ -183,15 +180,14 @@ fn workerpool<T: Pixel>(
                     _ => todo!("Error management {:?}", r),
                   }
                 }
-                let _ = inner.send_frame(Some(f), None);
+                let _ = ctx.send_frame(f);
               }
             }
 
-            inner.limit = Some(inner.frame_count);
-            let _ = inner.send_frame(None, None);
+            ctx.flush();
 
             loop {
-              match inner.receive_packet() {
+              match ctx.receive_packet() {
                 Ok(p) => wl.send.send(p).unwrap(),
                 Err(EncoderStatus::LimitReached) => break,
                 Err(EncoderStatus::Encoded) => {}
@@ -209,56 +205,33 @@ fn workerpool<T: Pixel>(
   }
 
   (
-    WorkerPoolSend {
-      recv_workers: recv_workers.clone(),
-      send_reassemble,
-      count: 0,
-    },
+    WorkerPoolSend { recv_workers: recv_workers.clone(), send_reassemble },
     WorkerPoolRecv { recv_reassemble, recv_workers },
   )
 }
 
 fn reassemble<P: Pixel>(
-  pool: WorkerPoolRecv<P>, s: &rayon::ScopeFifo,
-  send_packet: Sender<Packet<P>>,
+  pool: WorkerPoolRecv<P>, send_packet: Sender<Packet<P>>,
 ) {
-  s.spawn_fifo(move |_| {
-    let mut pending = BTreeMap::new();
-    let mut last_idx = 0;
-    let mut packet_index = 0;
-    for (idx, recv) in pool.recv_reassemble.iter() {
-      pending.insert(idx, recv);
-      while let Some(recv) = pending.remove(&last_idx) {
-        for mut p in recv {
-          // patch up the packet_index
-          p.input_frameno = packet_index;
-          let _ = send_packet.send(p);
-          packet_index += 1;
-        }
-        last_idx += 1;
-      }
+  // The single dispatcher queues the packet receivers in input order,
+  // before sending each GOP to its worker. Drain one GOP at a time even
+  // when a later worker finishes first.
+  let mut packet_index = 0;
+  for recv in pool.recv_reassemble.iter() {
+    for mut packet in recv {
+      packet.input_frameno = packet_index;
+      let _ = send_packet.send(packet);
+      packet_index += 1;
     }
+  }
 
-    while !pending.is_empty() {
-      if let Some(recv) = pending.remove(&last_idx) {
-        for mut p in recv {
-          // patch up the packet_index
-          p.input_frameno = packet_index;
-          let _ = send_packet.send(p);
-          packet_index += 1;
-        }
-      }
-      last_idx += 1;
-    }
-
-    pool.close();
-  });
+  pool.close();
 }
 
 impl Config {
   // Group the incoming frames in Gops, emit a SubGop at time.
-  fn scenechange<T: Pixel>(
-    &self, s: &rayon::ScopeFifo, r: Receiver<FrameInput<T>>,
+  fn scenechange<'scope, T: Pixel>(
+    &self, s: &'scope thread::Scope<'scope, '_>, r: Receiver<FrameInput<T>>,
   ) -> Receiver<SubGop<T>> {
     let inter_cfg = InterConfig::new(&self.enc);
     let pyramid_size = inter_cfg.keyframe_lookahead_distance() as usize;
@@ -267,7 +240,7 @@ impl Config {
 
     let mut sc = SceneChange::new(pyramid_size, &self.enc);
 
-    s.spawn_fifo(move |_| {
+    s.spawn(move || {
       let mut lookahead = Vec::new();
       for f in r.iter() {
         let (frame, _params) = f;
@@ -305,30 +278,37 @@ impl Config {
   }
 
   /// Encode the subgops, dispatch each Gop to an available worker
-  fn encode<T: Pixel>(
-    &self, s: &rayon::ScopeFifo, workers: usize, r: Receiver<SubGop<T>>,
-    send_packet: Sender<Packet<T>>,
+  fn encode<'scope, T: Pixel>(
+    &self, s: &'scope thread::Scope<'scope, '_>, workers: usize,
+    r: Receiver<SubGop<T>>, send_packet: Sender<Packet<T>>,
   ) {
-    let (mut workers, recv) = workerpool(s, workers, self.clone());
+    let (workers, recv) = workerpool(s, workers, self.clone());
 
-    s.spawn_fifo(move |_| {
-      let mut sg_send = workers.get_worker().unwrap();
+    s.spawn(move || {
+      let mut sg_send = None;
       for sb in r.iter() {
         let end_gop = sb.end_gop;
-        let _ = sg_send.send(sb);
+        let sender =
+          sg_send.get_or_insert_with(|| workers.get_worker().unwrap());
+        let _ = sender.send(sb);
 
         if end_gop {
-          sg_send = workers.get_worker().unwrap();
+          // Close this GOP before waiting for another worker. With one
+          // worker, it must finish flushing before it can accept more work.
+          sg_send = None;
         }
       }
     });
 
-    reassemble(recv, s, send_packet)
+    reassemble(recv, send_packet)
   }
 
   /// Create a single pass by-gop encoder channel
   ///
   /// Drop the `FrameSender<T>` endpoint to flush the encoder.
+  ///
+  /// The encoding pool is shared by up to `slots` GOPs. Blocking channel
+  /// operations run on separate threads so the pool can make progress.
   ///
   /// # Errors
   ///
@@ -351,23 +331,22 @@ impl Config {
     let (send_frame, receive_frame) = bounded(input_len);
     let (send_packet, receive_packet) = unbounded();
 
-    let cfg = self.clone();
-
-    let pool = self.new_thread_pool();
-
-    // TODO: move the accounting threads outside the threadpool
-    let run = move || {
-      let _ = rayon::scope_fifo(|s| {
+    // Blocking on a channel in the Rayon pool can leave no thread free
+    // to run the sender. Keep the blocking loops on scoped threads and
+    // share a single encoding pool across all GOP contexts.
+    let mut cfg = self.clone();
+    cfg.pool = self.new_thread_pool();
+    let threads = cfg
+      .pool
+      .as_ref()
+      .map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
+    let workers = slots.clamp(1, threads);
+    thread::spawn(move || {
+      thread::scope(|s| {
         let sg_recv = cfg.scenechange(s, receive_frame);
-        cfg.encode(s, slots, sg_recv, send_packet);
+        cfg.encode(s, workers, sg_recv, send_packet);
       });
-    };
-
-    if let Some(pool) = pool {
-      pool.spawn_fifo(run);
-    } else {
-      rayon::spawn_fifo(run);
-    }
+    });
 
     let channel = (
       FrameSender::new(frame_limit, send_frame, Arc::new(self.enc.clone())),
