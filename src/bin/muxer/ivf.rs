@@ -15,11 +15,33 @@ use rav1e::prelude::*;
 use std::fs;
 use std::fs::File;
 use std::io;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub struct IvfMuxer {
-  output: Box<dyn Write + Send>,
+  output: Box<dyn IvfOutput>,
+  frames: u64,
+}
+
+trait IvfOutput: Write + Send {
+  // Streaming outputs keep the initial unknown frame count.
+  fn set_frame_count(&mut self, _count: u32) -> io::Result<()> {
+    Ok(())
+  }
+}
+
+impl IvfOutput for io::Stdout {}
+
+impl IvfOutput for File {
+  fn set_frame_count(&mut self, count: u32) -> io::Result<()> {
+    // A named pipe or device can also be opened as a File.
+    if self.metadata()?.is_file() {
+      // The little-endian frame count occupies bytes 24..28 of the IVF header.
+      self.seek(SeekFrom::Start(24))?;
+      self.write_all(&count.to_le_bytes())?;
+    }
+    Ok(())
+  }
 }
 
 impl Muxer for IvfMuxer {
@@ -39,10 +61,16 @@ impl Muxer for IvfMuxer {
   #[profiling::function]
   fn write_frame(&mut self, pts: u64, data: &[u8], _frame_type: FrameType) {
     write_ivf_frame(&mut self.output, pts, data);
+    self.frames += 1;
   }
 
   fn flush(&mut self) -> io::Result<()> {
     self.output.flush()
+  }
+
+  fn finish(&mut self) -> io::Result<()> {
+    self.flush()?;
+    self.output.set_frame_count(u32::try_from(self.frames).unwrap_or(0))
   }
 }
 
@@ -94,6 +122,7 @@ impl IvfMuxer {
             .map_err(|e| e.context("Cannot open output file"))?,
         ),
       },
+      frames: 0,
     };
     Ok(Box::new(ivf))
   }
