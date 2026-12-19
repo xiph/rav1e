@@ -293,15 +293,19 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
     let shift = cfg.shift[0] as u8;
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn load_columns(input_ptr: *const i16, shift: u8) -> I32X8 {
-      // TODO: load 64-bits for x4 wide columns
-      shift_left(
-        I32X8::new(_mm256_cvtepi16_epi32(_mm_loadu_si128(
-          input_ptr as *const _,
-        ))),
-        shift,
-      )
+    unsafe fn load_columns(
+      input_ptr: *const i16, shift: u8, x4: bool,
+    ) -> I32X8 {
+      // A row of a 4-wide transform is only 64 bits. Loading 128 bits would
+      // read past the end of the input on the last row.
+      let a = if x4 {
+        _mm_loadl_epi64(input_ptr as *const _)
+      } else {
+        _mm_loadu_si128(input_ptr as *const _)
+      };
+      shift_left(I32X8::new(_mm256_cvtepi16_epi32(a)), shift)
     }
+    let x4 = txfm_size_col == 4;
 
     // Avoid zero initialization
     let tx_in = &mut [MaybeUninit::<I32X8>::uninit(); 64][..txfm_size_row];
@@ -311,13 +315,15 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
       for (in_slice, out_reg) in
         input[cg..].chunks(stride).zip(tx_in.iter_mut().rev())
       {
-        *out_reg = MaybeUninit::new(load_columns(in_slice.as_ptr(), shift));
+        *out_reg =
+          MaybeUninit::new(load_columns(in_slice.as_ptr(), shift, x4));
       }
     } else {
       for (in_slice, out_reg) in
         input[cg..].chunks(stride).zip(tx_in.iter_mut())
       {
-        *out_reg = MaybeUninit::new(load_columns(in_slice.as_ptr(), shift));
+        *out_reg =
+          MaybeUninit::new(load_columns(in_slice.as_ptr(), shift, x4));
       }
     }
 
