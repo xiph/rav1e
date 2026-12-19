@@ -232,7 +232,7 @@ pub struct CliOptions {
   #[clap(
     long,
     value_parser,
-    default_value_t = 0,
+    default_value_t = 1,
     help_heading = "VIDEO METADATA"
   )]
   pub time_scale: u64,
