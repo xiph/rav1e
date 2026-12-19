@@ -1118,7 +1118,14 @@ pub unsafe extern fn rav1e_twopass_in(
   }
 }
 
-/// Send the frame for encoding
+/// Send a frame for encoding or flush the encoder.
+///
+/// After the last frame, call `rav1e_send_frame(ctx, NULL)` to flush the
+/// encoder. Repeating the flush is harmless. Sending another frame after
+/// flushing returns `RA_ENCODER_STATUS_ENOUGH_DATA`.
+///
+/// Call `rav1e_receive_packet()` to drain the remaining packets until it
+/// returns `RA_ENCODER_STATUS_LIMIT_REACHED`.
 ///
 /// The function increases the frame internal reference count and it can be passed multiple
 /// times to different `rav1e_send_frame()` with a caveat:
@@ -1130,7 +1137,8 @@ pub unsafe extern fn rav1e_twopass_in(
 ///
 /// Returns:
 /// - `0` on success,
-/// - `> 0` if the input queue is full
+/// - `RA_ENCODER_STATUS_ENOUGH_DATA` if the queue is full or the encoder
+///   has already been flushed and a non-NULL frame was supplied,
 /// - `< 0` on unrecoverable failure
 #[no_mangle]
 pub unsafe extern fn rav1e_send_frame(
@@ -1200,12 +1208,18 @@ pub unsafe extern fn rav1e_status_to_str(
   status.to_c() as *const c_char
 }
 
-/// Receive encoded data
+/// Receive encoded data.
 ///
-/// Returns:
-/// - `0` on success
-/// - `> 0` if additional frame data is required
-/// - `< 0` on unrecoverable failure
+/// On `RA_ENCODER_STATUS_SUCCESS`, process the packet and release it with
+/// `rav1e_packet_unref()`. Only success produces a packet.
+///
+/// - `RA_ENCODER_STATUS_ENCODED`: a frame was encoded without emitting a
+///   packet. Continue receiving.
+/// - `RA_ENCODER_STATUS_NEED_MORE_DATA`: send more frames, or call
+///   `rav1e_send_frame(ctx, NULL)` if there are no more frames.
+/// - `RA_ENCODER_STATUS_LIMIT_REACHED`: all packets have been returned.
+/// - `RA_ENCODER_STATUS_NOT_READY`: handle the required two-pass data.
+/// - `RA_ENCODER_STATUS_FAILURE`: unrecoverable failure.
 #[no_mangle]
 pub unsafe extern fn rav1e_receive_packet(
   ctx: *mut Context, pkt: *mut *mut Packet,
