@@ -30,6 +30,9 @@ pub trait Muxer: Send {
   fn write_frame(&mut self, pts: u64, data: &[u8], frame_type: FrameType);
 
   fn flush(&mut self) -> io::Result<()>;
+
+  /// Finalize the stream after the last frame has been written.
+  fn finish(&mut self) -> io::Result<()>;
 }
 
 pub fn create_muxer<P: AsRef<Path>>(

@@ -592,6 +592,7 @@ fn run() -> Result<(), error::CliError> {
       cli.metrics_enabled,
     )?
   }
+  cli.io.output.finish().map_err(|e| e.context("Cannot finalize output"))?;
   if cli.benchmark {
     print_rusage();
   }
