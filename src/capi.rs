@@ -666,6 +666,25 @@ pub unsafe extern fn rav1e_config_unref(cfg: *mut Config) {
   }
 }
 
+fn set_rational(
+  enc: &mut rav1e::EncoderConfig, key: &str, value: Rational,
+) -> Result<(), ()> {
+  if value.num == 0 || value.den == 0 {
+    return Err(());
+  }
+  match key {
+    "time_base" => {
+      if value.num > u64::from(u32::MAX) || value.den > u64::from(u32::MAX) {
+        return Err(());
+      }
+      enc.time_base = value;
+    }
+    "sample_aspect_ratio" => enc.sample_aspect_ratio = value,
+    _ => return Err(()),
+  }
+  Ok(())
+}
+
 unsafe fn option_match(
   cfg: *mut Config, key: *const c_char, value: *const c_char,
 ) -> Result<(), ()> {
@@ -674,6 +693,12 @@ unsafe fn option_match(
   let enc = &mut (*cfg).cfg.enc;
 
   match key {
+    "time_base" | "sample_aspect_ratio" => {
+      let (num, den) = value.split_once(['/', ':']).ok_or(())?;
+      let num = num.parse().map_err(|_| ())?;
+      let den = den.parse().map_err(|_| ())?;
+      set_rational(enc, key, Rational::new(num, den))?;
+    }
     "width" => enc.width = value.parse().map_err(|_| ())?,
     "height" => enc.height = value.parse().map_err(|_| ())?,
     "speed" => {
@@ -749,6 +774,8 @@ unsafe fn option_match(
 /// Set a configuration parameter using its key and value as string.
 ///
 /// Available keys and values
+/// - `"time_base"`: seconds per tick, e.g. `"1/30"` or `"1:30"` (default `"1/30"`)
+/// - `"sample_aspect_ratio"`: pixel width to height, e.g. `"4:3"` or `"4/3"` (default `"1:1"`)
 /// - `"width"`: width of the frame, default `640`
 /// - `"height"`: height of the frame, default `480`
 /// - `"speed"`: 0-10, default `6`
@@ -782,9 +809,29 @@ pub unsafe extern fn rav1e_config_parse(
   }
 }
 
+/// Set `"time_base"` or `"sample_aspect_ratio"` using a rational value.
+///
+/// Both components must be positive. Time base components must fit in 32 bits.
+/// Returns 0 on success or a negative value on error without changing the setting.
+///
+/// # Safety
+/// `cfg` must point to a writable configuration and `key` must be a valid
+/// null-terminated string.
+#[no_mangle]
+pub unsafe extern fn rav1e_config_parse_rational(
+  cfg: *mut Config, key: *const c_char, value: Rational,
+) -> c_int {
+  let Ok(key) = CStr::from_ptr(key).to_str() else { return -1 };
+  match set_rational(&mut (*cfg).cfg.enc, key, value) {
+    Ok(()) => 0,
+    Err(()) => -1,
+  }
+}
+
 /// Set a configuration parameter using its key and value as integer.
 ///
-/// Available keys and values are the same as `rav1e_config_parse()`
+/// See `rav1e_config_parse()` for integer and boolean options. For fractions,
+/// use `rav1e_config_parse_rational()` or the string API.
 ///
 /// Return a negative value on error or 0.
 #[no_mangle]
@@ -1513,6 +1560,64 @@ mod test {
       rav1e_frame_unref(f);
       rav1e_context_unref(rax);
       rav1e_config_unref(rac);
+    }
+  }
+
+  #[test]
+  fn parse_rational_options() {
+    unsafe {
+      let cfg = rav1e_config_default();
+      let time = c"time_base".as_ptr();
+      let aspect = c"sample_aspect_ratio".as_ptr();
+      for input in [c"1001/30000", c"1001:30000"] {
+        assert_eq!(rav1e_config_parse(cfg, time, input.as_ptr()), 0);
+        let t = (*cfg).cfg.enc.time_base;
+        assert_eq!((t.num, t.den), (1001, 30000));
+      }
+      assert_eq!(rav1e_config_parse(cfg, aspect, c"4:3".as_ptr()), 0);
+      let sar = (*cfg).cfg.enc.sample_aspect_ratio;
+      assert_eq!((sar.num, sar.den), (4, 3));
+      assert_eq!(
+        rav1e_config_parse_rational(cfg, aspect, Rational::new(32, 27)),
+        0
+      );
+      assert_eq!(
+        rav1e_config_parse_rational(cfg, time, Rational::new(1, 25)),
+        0
+      );
+      for input in [
+        c"1",
+        c"/2",
+        c"1:",
+        c"1/2:3",
+        c"-1:2",
+        c"0:1",
+        c"1/0",
+        c"4294967296/1",
+      ] {
+        assert_eq!(rav1e_config_parse(cfg, time, input.as_ptr()), -1);
+      }
+      for key in [time, aspect] {
+        assert_eq!(
+          rav1e_config_parse_rational(cfg, key, Rational::new(1, 0)),
+          -1
+        );
+      }
+      assert_eq!(
+        rav1e_config_parse_rational(
+          cfg,
+          c"width".as_ptr(),
+          Rational::new(3, 2)
+        ),
+        -1
+      );
+      let enc = &(*cfg).cfg.enc;
+      assert_eq!((enc.time_base.num, enc.time_base.den), (1, 25));
+      assert_eq!(
+        (enc.sample_aspect_ratio.num, enc.sample_aspect_ratio.den),
+        (32, 27)
+      );
+      rav1e_config_unref(cfg);
     }
   }
 
