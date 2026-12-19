@@ -91,6 +91,11 @@ pub mod rust {
     let txfm_func_col = get_func(cfg.txfm_type_col);
     let txfm_func_row = get_func(cfg.txfm_type_row);
 
+    // The first shift is always a left shift or zero. Apply it as we
+    // load the column to avoid another pass over the temporary buffer.
+    let shift = cfg.shift[0];
+    debug_assert!(shift >= 0);
+
     // Columns
     for c in 0..txfm_size_col {
       let mut col_coeffs = Aligned::<[MaybeUninit<i32>; 64]>::uninit_array();
@@ -98,63 +103,58 @@ pub mod rust {
       if cfg.ud_flip {
         // flip upside down
         for r in 0..txfm_size_row {
-          col_coeffs[r]
-            .write((input[(txfm_size_row - r - 1) * stride + c]).into());
+          col_coeffs[r].write(
+            i32::from(input[(txfm_size_row - r - 1) * stride + c]) << shift,
+          );
+        }
+      } else if shift == 0 {
+        for r in 0..txfm_size_row {
+          col_coeffs[r].write(i32::from(input[r * stride + c]));
         }
       } else {
         for r in 0..txfm_size_row {
-          col_coeffs[r].write((input[r * stride + c]).into());
+          col_coeffs[r].write(i32::from(input[r * stride + c]) << shift);
         }
       }
       // SAFETY: The loops above have initialized all txfm_size_row elements
       let col_coeffs = unsafe { slice_assume_init_mut(col_coeffs) };
 
-      av1_round_shift_array(col_coeffs, txfm_size_row, -cfg.shift[0]);
       txfm_func_col(col_coeffs);
       av1_round_shift_array(col_coeffs, txfm_size_row, -cfg.shift[1]);
-      if cfg.lr_flip {
-        for r in 0..txfm_size_row {
-          // flip from left to right
-          buf[r * txfm_size_col + (txfm_size_col - c - 1)]
-            .write(col_coeffs[r]);
-        }
-      } else {
-        for r in 0..txfm_size_row {
-          buf[r * txfm_size_col + c].write(col_coeffs[r]);
-        }
+      let col = if cfg.lr_flip { txfm_size_col - c - 1 } else { c };
+      for (row, &value) in
+        buf.chunks_exact_mut(txfm_size_col).zip(col_coeffs.iter())
+      {
+        row[col].write(value);
       }
     }
     // SAFETY: The loops above have initialized the entire buf
     let buf = unsafe { slice_assume_init_mut(buf) };
 
-    // Rows
-    for (r, row_coeffs) in buf.chunks_exact_mut(txfm_size_col).enumerate() {
-      txfm_func_row(row_coeffs);
-      av1_round_shift_array(row_coeffs, txfm_size_col, -cfg.shift[2]);
+    // Rows. Coefficients are stored column-major within each 32x32
+    // group. For a 64x64 transform the group order is top left, bottom
+    // left, top right, bottom right. Restart r at zero for each group.
+    let output = &mut output[..buf.len()];
+    let output_stride = txfm_size_row.min(32);
+    let group_len = output_stride * txfm_size_col.min(32);
+    for (group, rows) in buf.chunks_mut(32 * txfm_size_col).enumerate() {
+      let output = &mut output[group * group_len..];
+      for (r, row) in rows.chunks_exact_mut(txfm_size_col).enumerate() {
+        txfm_func_row(row);
+        av1_round_shift_array(row, txfm_size_col, -cfg.shift[2]);
 
-      // Store output in at most 32x32 chunks so that the first 32x32
-      // coefficients are stored first. When we don't have 64 rows, there is no
-      // change in order. With 64 rows, the chunks are in this order
-      //  - First 32 rows and first 32 cols
-      //  - Last 32 rows and first 32 cols
-      //  - First 32 rows and last 32 cols
-      //  - Last 32 rows and last 32 cols
-
-      // Output is grouped into 32x32 chunks so a stride of at most 32 is
-      // used for each chunk.
-      let output_stride = txfm_size_row.min(32);
-
-      // Split the first 32 rows from the last 32 rows
-      let output = &mut output
-        [(r >= 32) as usize * output_stride * txfm_size_col.min(32)..];
-
-      for cg in (0..txfm_size_col).step_by(32) {
-        // Split the first 32 cols from the last 32 cols
-        let output = &mut output[txfm_size_row * cg..];
-
-        for c in 0..txfm_size_col.min(32) {
-          output[c * output_stride + (r & 31)]
-            .write(T::cast_from(row_coeffs[c + cg]));
+        let write = |out: &mut [MaybeUninit<T>], coeffs: &[i32]| {
+          for (col, &coeff) in out.chunks_exact_mut(output_stride).zip(coeffs)
+          {
+            col[r].write(T::cast_from(coeff));
+          }
+        };
+        // A second column group starts after all rows of the first.
+        if txfm_size_col <= 32 {
+          write(output, row);
+        } else {
+          write(output, &row[..32]);
+          write(&mut output[32 * txfm_size_row..], &row[32..]);
         }
       }
     }
