@@ -474,7 +474,12 @@ impl<T: Pixel> FrameState<T> {
     let luma_height = frame.planes[0].cfg.height;
 
     let hres = frame.planes[0].downsampled(fi.width, fi.height);
-    let qres = hres.downsampled(fi.width, fi.height);
+    // v_frame pads a decimated plane using (size + dec) >> dec. Round
+    // up to complete 4x4 groups so a one-pixel remainder is preserved.
+    let qres = hres.downsampled(
+      fi.width.align_power_of_two(2),
+      fi.height.align_power_of_two(2),
+    );
 
     Self {
       sb_size_log2: fi.sb_size_log2(),
@@ -3847,6 +3852,49 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn quarter_resolution_luma_padding() {
+    // Cover every remainder modulo four, including a single pixel in
+    // the last column or row of a downsampling block.
+    for (width, height) in [(17, 21), (18, 23), (19, 22), (20, 24)] {
+      let config =
+        Arc::new(EncoderConfig { width, height, ..Default::default() });
+      let sequence = Arc::new(Sequence::new(&config));
+      let fi = FrameInvariants::<u8>::new(config, sequence);
+      let mut frame = Frame::new(width, height, fi.sequence.chroma_sampling);
+      let luma = &mut frame.planes[0];
+      let stride = luma.cfg.stride;
+      for y in 0..height {
+        for x in 0..width {
+          luma.data_origin_mut()[y * stride + x] = (4 * (x + y)) as u8;
+        }
+      }
+      luma.pad(width, height);
+      let fs = FrameState::new_with_frame(&fi, Arc::new(frame));
+      let q = &fs.input_qres;
+      assert_eq!((q.cfg.xdec, q.cfg.ydec), (2, 2));
+
+      // The ramp makes both averages exact. At the half-resolution
+      // boundary, repeat the final pair before averaging a second time.
+      let sum = |start: usize, len: usize| {
+        let pair = |i: usize| i + (i + 1).min(len - 1);
+        pair(start)
+          + if start + 2 < len { pair(start + 2) } else { pair(start) }
+      };
+      for y in 0..=height.div_ceil(4) {
+        for x in 0..=width.div_ceil(4) {
+          let sx = x.min(width.div_ceil(4) - 1) * 4;
+          let sy = y.min(height.div_ceil(4) - 1) * 4;
+          assert_eq!(
+            q.p(x, y) as usize,
+            sum(sx, width) + sum(sy, height),
+            "{width}x{height} at ({x}, {y})"
+          );
+        }
+      }
+    }
+  }
 
   #[test]
   fn check_partition_types_order() {
