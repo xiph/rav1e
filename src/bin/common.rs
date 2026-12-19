@@ -719,3 +719,44 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
 
   Ok(cfg)
 }
+
+/// Read one chunk of two-pass data: a big-endian `u64` length, then that
+/// many bytes. An empty chunk marks the end of the frame packets.
+///
+/// The length comes from the file, so the data is read through `take`
+/// instead of being allocated up front: a corrupt length then fails as a
+/// short read rather than aborting on a huge allocation.
+pub fn read_pass_data(file: &mut impl Read) -> io::Result<Vec<u8>> {
+  let mut buflen = [0u8; 8];
+  file.read_exact(&mut buflen)?;
+  let len = u64::from_be_bytes(buflen);
+
+  let mut data = Vec::new();
+  file.take(len).read_to_end(&mut data)?;
+  if data.len() as u64 != len {
+    return Err(io::ErrorKind::UnexpectedEof.into());
+  }
+  Ok(data)
+}
+
+#[cfg(test)]
+mod test {
+  use super::read_pass_data;
+
+  #[test]
+  fn read_pass_data_chunks() {
+    let mut file: &[u8] =
+      &[0, 0, 0, 0, 0, 0, 0, 2, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(read_pass_data(&mut file).unwrap(), [7, 8]);
+    assert!(read_pass_data(&mut file).unwrap().is_empty());
+    assert!(read_pass_data(&mut file).is_err());
+  }
+
+  #[test]
+  fn read_pass_data_huge_length() {
+    // A corrupt length must fail as a short read, not try to allocate it
+    let mut file: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1];
+    let err = read_pass_data(&mut file).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+  }
+}

@@ -124,14 +124,7 @@ fn process_frame<T: Pixel, D: Decoder>(
   // Submit first pass data to pass 2.
   if let Some(passfile) = pass2file.as_mut() {
     while ctx.rc_second_pass_data_required() > 0 {
-      let mut buflen = [0u8; 8];
-      passfile
-        .read_exact(&mut buflen)
-        .map_err(|e| e.context("Unable to read the two-pass data file."))?;
-      let mut data = vec![0u8; u64::from_be_bytes(buflen) as usize];
-
-      passfile
-        .read_exact(&mut data)
+      let data = read_pass_data(passfile)
         .map_err(|e| e.context("Unable to read the two-pass data file."))?;
 
       ctx
@@ -454,13 +447,7 @@ fn run() -> Result<(), error::CliError> {
       let mut f = File::open(f).map_err(|e| {
         e.context("Unable to open file for reading two-pass data")
       })?;
-      let mut buflen = [0u8; 8];
-      f.read_exact(&mut buflen)
-        .map_err(|e| e.context("Summary data too short"))?;
-      let len = i64::from_be_bytes(buflen);
-      let mut buf = vec![0u8; len as usize];
-
-      f.read_exact(&mut buf)
+      let buf = read_pass_data(&mut f)
         .map_err(|e| e.context("Summary data too short"))?;
 
       rc = RateControlConfig::from_summary_slice(&buf)
