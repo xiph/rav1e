@@ -342,6 +342,7 @@ pub enum Verboseness {
 
 pub struct ParsedCliOptions {
   pub io: EncoderIO,
+  pub input_bytes: Option<u64>,
   pub enc: EncoderConfig,
   pub limit: usize,
   pub color_range_specified: bool,
@@ -483,6 +484,14 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   };
 
   let limit = matches.limit;
+  let input_bytes = if limit == 0 && matches.input.as_os_str() != "-" {
+    std::fs::metadata(&matches.input)
+      .ok()
+      .filter(|m| m.is_file())
+      .map(|m| m.len())
+  } else {
+    None
+  };
   if enc.still_picture && limit > 1 {
     panic!("A limit cannot be set above 1 in still picture mode");
   }
@@ -492,6 +501,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
 
   Ok(ParsedCliOptions {
     io,
+    input_bytes,
     enc,
     limit,
     color_range_specified: matches.range.is_some(),
