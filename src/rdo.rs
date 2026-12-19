@@ -851,6 +851,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
     }
   }
 
+  // The skip trial leaves the inter predictor in the reconstruction buffer.
+  // Only the first non-skip trial may reuse it, since residuals can then
+  // overwrite it. Inter transform selection does not write pixels.
+  let mut inter_prediction_ready = false;
   // Find the best chroma prediction mode for the current luma prediction mode
   let mut chroma_rdo = |skip: bool| -> bool {
     use crate::segmentation::select_segment;
@@ -901,8 +905,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           mv_stack,
           rdo_type,
           need_recon_pixel,
+          inter_prediction_ready,
           None,
         );
+        inter_prediction_ready = skip;
 
         let rate = wr.tell_frac() - tell;
         let distortion = if fi.use_tx_domain_distortion && !need_recon_pixel {
@@ -1071,6 +1077,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           &[],
           rdo_type,
           true, // For CFL, luma should be always reconstructed.
+          false,
           None,
         );
 
@@ -1319,6 +1326,19 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
 
     // Calculate SATD for each mode
     if num_modes_rdo != inter_mode_set.len() {
+      // Modes for one reference set are contiguous. Their signaling
+      // costs may differ even when they predict the same luma pixels.
+      // Reuse only the screening score, keeping every mode for RDO.
+      let idx = mvs_set.len() - 1;
+      for j in (0..idx).rev() {
+        if inter_mode_set[j].1 != i {
+          break;
+        }
+        if mvs_set[j] == mvs {
+          satds.push(satds[j]);
+          return;
+        }
+      }
       let tile_rect = ts.tile_rect();
       let rec = &mut ts.rec.planes[0];
       let po = tile_bo.plane_offset(rec.plane_cfg);

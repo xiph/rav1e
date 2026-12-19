@@ -1941,7 +1941,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
   tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
   tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
-  rdo_type: RDOType, need_recon_pixel: bool,
+  rdo_type: RDOType, need_recon_pixel: bool, reuse_inter_prediction: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let planes =
@@ -1965,11 +1965,19 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       fi.sequence.chroma_sampling,
     );
   }
-  cw.bc.blocks.set_block_size(tile_bo, bsize);
-  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode);
-  cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
-  cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
-  cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
+  // Rollback restores entropy and neighbor contexts, but leaves the
+  // prediction metadata from the skip trial in the tile. The transform
+  // size can change when the non-skip trial splits an inter transform.
+  if reuse_inter_prediction {
+    debug_assert!(is_inter && !skip);
+    if fi.enable_inter_txfm_split {
+      cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
+    }
+  } else {
+    cw.bc
+      .blocks
+      .set_prediction(tile_bo, bsize, luma_mode, tx_size, ref_frames, mvs);
+  }
 
   //write_q_deltas();
   if cw.bc.code_deltas
@@ -2178,7 +2186,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     }
   }
 
-  if fi.sequence.enable_intra_edge_filter {
+  if fi.sequence.enable_intra_edge_filter && !reuse_inter_prediction {
     for y in 0..bsize.height_mi() {
       if tile_bo.0.y + y >= ts.mi_height {
         continue;
@@ -2196,9 +2204,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
 
   if is_inter {
-    motion_compensate(
-      fi, ts, cw, luma_mode, ref_frames, mvs, bsize, tile_bo, false,
-    );
+    if !reuse_inter_prediction {
+      motion_compensate(
+        fi, ts, cw, luma_mode, ref_frames, mvs, bsize, tile_bo, false,
+      );
+    }
     write_tx_tree(
       fi,
       ts,
@@ -2626,6 +2636,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     &mv_stack,
     rdo_type,
     true,
+    false,
     enc_stats,
   );
 }
@@ -3144,6 +3155,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         &mv_stack,
         RDOType::PixelDistRealRate,
         true,
+        false,
         Some(enc_stats),
       );
     }
