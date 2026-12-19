@@ -47,6 +47,10 @@ const TWOPASS_PACKET_SZ: usize = 8;
 
 const SEF_BITS: i64 = 24;
 
+// The largest reservoir size, in bits. The reservoir fullness is later added
+// to and subtracted from, so leave headroom below i64::MAX.
+const RESERVOIR_MAX_LIMIT: i64 = 1 << 62;
+
 // The scale of AV1 quantizer tables (relative to the pixel domain), i.e., Q3.
 pub(crate) const QSCALE: i32 = 3;
 
@@ -1389,7 +1393,12 @@ impl RCState {
     self.nframes_left = s.nframes;
     self.nframes_total_total = s.nframes.iter().sum();
     if self.frame_metrics.is_empty() {
-      self.reservoir_frame_delay = s.ntus;
+      // Unlike a configured delay, the TU count from the summary is not
+      //  bounded, so keep the reservoir size in range. This only limits
+      //  absurd bitrates, such as at very low frame rates.
+      let max_delay =
+        (RESERVOIR_MAX_LIMIT / self.bits_per_tu).min(i32::MAX as i64) as i32;
+      self.reservoir_frame_delay = s.ntus.min(max_delay);
       self.scale_window_nframes = self.nframes_total;
       self.scale_window_sum = s.scale_sum;
       self.reservoir_max =
@@ -1642,5 +1651,40 @@ impl RCState {
       }
     }
     Ok(consumed)
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  fn summary(ntus: i32) -> RCSummary {
+    let mut nframes = [0; FRAME_NSUBTYPES + 1];
+    nframes[FRAME_SUBTYPE_I] = ntus;
+    RCSummary { ntus, nframes, total: ntus, ..Default::default() }
+  }
+
+  #[test]
+  fn second_pass_huge_ntus() {
+    // The lowest frame rate gives the largest bits per TU
+    for ntus in [131_073, 200_000, i32::MAX, 131_072] {
+      let mut rc =
+        RCState::new(16, 16, 1, 4294967295, 1_000_000, None, 0, 240, None);
+      rc.setup_second_pass(&summary(ntus));
+      assert!(rc.reservoir_frame_delay <= ntus);
+      assert!(rc.reservoir_max <= RESERVOIR_MAX_LIMIT);
+      assert_eq!(rc.reservoir_target, (rc.reservoir_max + 1) >> 1);
+    }
+  }
+
+  #[test]
+  fn second_pass_long_file_keeps_whole_file_reservoir() {
+    // Two hours at 30 fps and 5 Mbps
+    let ntus = 216_000;
+    let mut rc =
+      RCState::new(1920, 1080, 30, 1, 5_000_000, None, 0, 240, None);
+    rc.setup_second_pass(&summary(ntus));
+    assert_eq!(rc.reservoir_frame_delay, ntus);
+    assert_eq!(rc.reservoir_max, rc.bits_per_tu * ntus as i64);
   }
 }
