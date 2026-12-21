@@ -43,7 +43,7 @@ use crate::predict::{
 use crate::rdo_tables::*;
 use crate::tiling::*;
 use crate::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
-use crate::util::{init_slice_repeat_mut, Aligned, Pixel};
+use crate::util::{init_slice_repeat_mut, Aligned, CastFromPrimitive, Pixel};
 use crate::write_tx_blocks;
 use crate::write_tx_tree;
 use crate::Tune;
@@ -251,9 +251,10 @@ pub const fn clip_visible_bsize(
 }
 
 // Compute the pixel-domain distortion for an encode
-fn compute_distortion<T: Pixel>(
+pub(crate) fn compute_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
+  luma_distortion: &mut Option<ScaledDistortion>,
 ) -> ScaledDistortion {
   let area = Area::BlockStartingAt { bo: tile_bo.0 };
   let input_region = ts.input_tile.planes[0].subregion(area);
@@ -273,7 +274,9 @@ fn compute_distortion<T: Pixel>(
     return ScaledDistortion::zero();
   }
 
-  let mut distortion = match fi.config.tune {
+  // The luma reconstruction does not depend on the chroma mode. Reuse
+  // only its pixel error, adding both chroma planes afresh for each mode.
+  let mut distortion = *luma_distortion.get_or_insert_with(|| match fi.config.tune {
     Tune::Psychovisual => cdef_dist_wxh(
       &input_region,
       &rec_region,
@@ -304,7 +307,7 @@ fn compute_distortion<T: Pixel>(
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
     ),
-  } * fi.dist_scale[0];
+  } * fi.dist_scale[0]);
 
   if is_chroma_block
     && !luma_only
@@ -564,7 +567,19 @@ pub struct RawDistortion(u64);
 pub struct Distortion(pub u64);
 
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 pub struct ScaledDistortion(u64);
+
+/// The luma transform is invariant across chroma candidates for the
+/// same prediction mode, segment and transform parameters.
+pub(crate) struct LumaTransform<'a, C> {
+  pub coeffs: &'a mut [C],
+  pub result: Option<(u16, ScaledDistortion)>,
+  pub pixel_error: Option<ScaledDistortion>,
+  pub start_bits: u32,
+  pub best_cost: f64,
+  pub pruned: bool,
+}
 
 impl DistortionScale {
   /// Bits past the radix point
@@ -863,9 +878,35 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       let (tx_size, tx_type) = rdo_tx_size_type(
         fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, skip,
       );
+      // Keep the luma reconstruction in place. A split transform can
+      // depend on earlier reconstructions and needs multiple coefficient
+      // buffers. Keep that path and estimated-rate trials unchanged.
+      let mut coeffs =
+        Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
+      let mut luma = (luma_mode_is_intra
+        && mode_set_chroma.len() > 1
+        && tx_size.block_size() == bsize
+        && rdo_type.needs_coeff_rate())
+      .then(|| LumaTransform {
+        coeffs: init_slice_repeat_mut(
+          &mut coeffs.data[..av1_get_coded_tx_size(tx_size).area()],
+          T::Coeff::cast_from(0),
+        ),
+        result: None,
+        pixel_error: None,
+        start_bits: 0,
+        best_cost: best.rd_cost,
+        pruned: false,
+      });
+      // The next segment can change quantization and reconstruction.
+      let mut luma_distortion = None;
       for &chroma_mode in mode_set_chroma.iter() {
         let wr = &mut WriterCounter::new();
         let tell = wr.tell_frac();
+        if let Some(cache) = &mut luma {
+          cache.start_bits = tell;
+          cache.best_cost = best.rd_cost;
+        }
 
         if bsize >= BlockSize::BLOCK_8X8 && bsize.is_sqr() {
           cw.write_partition(
@@ -886,6 +927,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           ts,
           cw,
           wr,
+          luma.as_mut(),
           luma_mode,
           chroma_mode,
           angle_delta,
@@ -904,6 +946,15 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           None,
         );
 
+        if let Some(cache) = &luma {
+          if cache.pruned {
+            cw.rollback(cw_checkpoint);
+            // The next chroma mode may have a different signaling cost.
+            continue;
+          }
+          luma_distortion = cache.pixel_error;
+        }
+
         let rate = wr.tell_frac() - tell;
         let distortion = if fi.use_tx_domain_distortion && !need_recon_pixel {
           compute_tx_distortion(
@@ -917,7 +968,15 @@ fn luma_chroma_mode_rdo<T: Pixel>(
             false,
           )
         } else {
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
+          compute_distortion(
+            fi,
+            ts,
+            bsize,
+            is_chroma_block,
+            tile_bo,
+            false,
+            &mut luma_distortion,
+          )
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
@@ -1023,6 +1082,7 @@ pub fn rdo_mode_decision<T: Pixel>(
       ts,
       cw,
       &mut wr,
+      None,
       best.pred_mode_luma,
       best.pred_mode_luma,
       angle_delta,
@@ -1056,6 +1116,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           ts,
           cw,
           &mut wr,
+          None,
           best.pred_mode_luma,
           chroma_mode,
           angle_delta,
@@ -1077,8 +1138,15 @@ pub fn rdo_mode_decision<T: Pixel>(
         let rate = wr.tell_frac() - tell;
 
         // For CFL, tx-domain distortion is not an option.
-        let distortion =
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false);
+        let distortion = compute_distortion(
+          fi,
+          ts,
+          bsize,
+          is_chroma_block,
+          tile_bo,
+          false,
+          &mut None,
+        );
         let rd = compute_rd_cost(fi, rate, distortion);
         if rd < best.rd_cost {
           best.rd_cost = rd;
@@ -1766,6 +1834,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         ts,
         cw,
         &mut wr,
+        None,
         mode,
         mode,
         AngleDelta::default(),
@@ -1794,7 +1863,15 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         true,
       )
     } else {
-      compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, true)
+      compute_distortion(
+        fi,
+        ts,
+        bsize,
+        is_chroma_block,
+        tile_bo,
+        true,
+        &mut None,
+      )
     };
     cw.rollback(cw_checkpoint.as_ref().unwrap());
 

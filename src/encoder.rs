@@ -1401,11 +1401,12 @@ fn get_qidx<T: Pixel>(
 ///
 /// - If the block size is invalid for subsampling
 /// - If a tx type other than DCT is used for 64x64 blocks
-pub fn encode_tx_block<T: Pixel, W: Writer>(
+pub fn encode_tx_block<T: Pixel, W: Writer, const CACHE_LUMA: bool>(
   fi: &FrameInvariants<T>,
   ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter,
   w: &mut W,
+  luma: Option<&mut LumaTransform<'_, T::Coeff>>,
   p: usize,
   // Offset in the luma plane of the partition enclosing this block.
   tile_partition_bo: TileBlockOffset,
@@ -1430,6 +1431,9 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   rdo_type: RDOType,
   need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
+  // Only intra luma calls can use this cache. Compile out the checks
+  // in the inter and chroma transform paths.
+  let mut luma = if CACHE_LUMA { luma } else { None };
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[p].cfg;
   let tile_rect = ts.tile_rect().decimated(xdec, ydec);
   let area = Area::BlockRect {
@@ -1455,6 +1459,44 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     "mode.is_intra()={:#?}, plane={:#?}, tx_size.block_size()={:#?}, plane_bsize={:#?}, need_recon_pixel={:#?}",
     mode.is_intra(), p, tx_size.block_size(), plane_bsize, need_recon_pixel);
 
+  let frame_bo = ts.to_frame_block_offset(tx_bo);
+  let mut write_coeffs = |qcoeffs: &[T::Coeff], eob| {
+    debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
+    debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
+    let frame_clipped_txw: usize =
+      (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
+        .min(tx_size.width());
+    let frame_clipped_txh: usize =
+      (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
+        .min(tx_size.height());
+
+    cw.write_coeffs_lv_map(
+      w,
+      p,
+      tx_bo,
+      qcoeffs,
+      eob,
+      mode,
+      tx_size,
+      tx_type,
+      plane_bsize,
+      xdec,
+      ydec,
+      fi.use_reduced_tx_set,
+      frame_clipped_txw,
+      frame_clipped_txh,
+    )
+  };
+  if let Some(cache) = &luma {
+    debug_assert!(p == 0 && mode.is_intra() && tx_size.block_size() == bsize);
+    debug_assert!(!skip && rdo_type.needs_coeff_rate());
+    if let Some((eob, dist)) = cache.result {
+      // Replay symbols in the current writer. A different chroma mode
+      // can change the coding state preceding these coefficients.
+      return (write_coeffs(cache.coeffs, eob), dist);
+    }
+  }
+
   let ief_params = if mode.is_directional()
     && fi.sequence.enable_intra_edge_filter
   {
@@ -1468,7 +1510,6 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     None
   };
 
-  let frame_bo = ts.to_frame_block_offset(tx_bo);
   let rec = &mut ts.rec.planes[p];
 
   if mode.is_intra() {
@@ -1515,10 +1556,14 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
   let residual = &mut residual.data[..tx_size.area()];
   let coeffs = &mut coeffs.data[..tx_size.area()];
-  let qcoeffs = init_slice_repeat_mut(
-    &mut qcoeffs.data[..coded_tx_area],
-    T::Coeff::cast_from(0),
-  );
+  let qcoeffs = if let Some(cache) = &mut luma {
+    &mut *cache.coeffs
+  } else {
+    init_slice_repeat_mut(
+      &mut qcoeffs.data[..coded_tx_area],
+      T::Coeff::cast_from(0),
+    )
+  };
   let rcoeffs = &mut rcoeffs.data[..coded_tx_area];
 
   let (visible_tx_w, visible_tx_h) = clip_visible_bsize(
@@ -1556,31 +1601,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
-    debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
-    debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
-    let frame_clipped_txw: usize =
-      (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
-        .min(tx_size.width());
-    let frame_clipped_txh: usize =
-      (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
-        .min(tx_size.height());
-
-    cw.write_coeffs_lv_map(
-      w,
-      p,
-      tx_bo,
-      qcoeffs,
-      eob,
-      mode,
-      tx_size,
-      tx_type,
-      plane_bsize,
-      xdec,
-      ydec,
-      fi.use_reduced_tx_set,
-      frame_clipped_txw,
-      frame_clipped_txh,
-    )
+    write_coeffs(qcoeffs, eob)
   } else {
     true
   };
@@ -1657,6 +1678,9 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       ScaledDistortion::zero()
     };
 
+  if let Some(cache) = luma {
+    cache.result = Some((eob, tx_dist));
+  }
   (has_coeff, tx_dist)
 }
 
@@ -1936,7 +1960,8 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 #[profiling::function]
 pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
+  cw: &mut ContextWriter, w: &mut W,
+  luma: Option<&mut LumaTransform<'_, T::Coeff>>, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
   tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
@@ -2221,6 +2246,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       ts,
       cw,
       w,
+      luma,
       luma_mode,
       chroma_mode,
       angle_delta,
@@ -2242,11 +2268,12 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 /// - If attempting to encode a lossless block (not yet supported)
 pub fn write_tx_blocks<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
-  chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
-  rdo_type: RDOType, need_recon_pixel: bool,
+  cw: &mut ContextWriter, w: &mut W,
+  mut luma: Option<&mut LumaTransform<'_, T::Coeff>>,
+  luma_mode: PredictionMode, chroma_mode: PredictionMode,
+  angle_delta: AngleDelta, tile_bo: TileBlockOffset, bsize: BlockSize,
+  tx_size: TxSize, tx_type: TxType, skip: bool, cfl: CFLParams,
+  luma_only: bool, rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
@@ -2264,14 +2291,16 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   let do_chroma =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  ts.qc.update(
-    qidx,
-    tx_size,
-    luma_mode.is_intra(),
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[0],
-    0,
-  );
+  if !luma.as_ref().is_some_and(|cache| cache.result.is_some()) {
+    ts.qc.update(
+      qidx,
+      tx_size,
+      luma_mode.is_intra(),
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[0],
+      0,
+    );
+  }
 
   for by in 0..bh {
     for bx in 0..bw {
@@ -2283,11 +2312,12 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         continue;
       }
       let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
-      let (has_coeff, dist) = encode_tx_block(
+      let (has_coeff, dist) = encode_tx_block::<T, W, true>(
         fi,
         ts,
         cw,
         w,
+        luma.as_deref_mut(),
         0,
         tile_bo,
         bx,
@@ -2307,6 +2337,31 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
       );
       partition_has_coeff |= has_coeff;
       tx_dist += dist;
+    }
+  }
+
+  if let Some(cache) = luma {
+    // Mode syntax and luma coefficients have already been counted.
+    // The remaining chroma rate and distortion can only add cost.
+    // A tie cannot replace the winner. Omit both chroma transforms
+    // if this trial already loses on the luma contribution.
+    let error = if fi.use_tx_domain_distortion {
+      tx_dist
+    } else {
+      compute_distortion(
+        fi,
+        ts,
+        bsize,
+        false,
+        tile_bo,
+        true,
+        &mut cache.pixel_error,
+      )
+    };
+    let bits = w.tell_frac() - cache.start_bits;
+    cache.pruned = compute_rd_cost(fi, bits, error) >= cache.best_cost;
+    if cache.pruned {
+      return (partition_has_coeff, tx_dist);
     }
   }
 
@@ -2371,11 +2426,12 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         let mut po = tile_bo.plane_offset(&ts.input.planes[p].cfg);
         po.x += (bx * uv_tx_size.width()) as isize;
         po.y += (by * uv_tx_size.height()) as isize;
-        let (has_coeff, dist) = encode_tx_block(
+        let (has_coeff, dist) = encode_tx_block::<T, W, false>(
           fi,
           ts,
           cw,
           w,
+          None,
           p,
           tile_bo,
           bx,
@@ -2448,11 +2504,12 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
       }
 
       let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
-      let (has_coeff, dist) = encode_tx_block(
+      let (has_coeff, dist) = encode_tx_block::<T, W, false>(
         fi,
         ts,
         cw,
         w,
+        None,
         0,
         tile_bo,
         0,
@@ -2532,11 +2589,12 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         let mut po = tile_bo.plane_offset(&ts.input.planes[p].cfg);
         po.x += (bx * uv_tx_size.width()) as isize;
         po.y += (by * uv_tx_size.height()) as isize;
-        let (has_coeff, dist) = encode_tx_block(
+        let (has_coeff, dist) = encode_tx_block::<T, W, false>(
           fi,
           ts,
           cw,
           w,
+          None,
           p,
           tile_bo,
           bx,
@@ -2611,6 +2669,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     ts,
     cw,
     if cdef_coded { w_post_cdef } else { w_pre_cdef },
+    None,
     mode_luma,
     mode_chroma,
     mode_decision.angle_delta,
@@ -3129,6 +3188,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         ts,
         cw,
         if cdef_coded { w_post_cdef } else { w_pre_cdef },
+        None,
         mode_luma,
         mode_chroma,
         part_decision.angle_delta,
