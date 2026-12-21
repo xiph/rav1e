@@ -595,7 +595,9 @@ pub fn estimate_motion<T: Pixel>(
 
     if let Some(pmv) = pmv {
       let use_satd: bool = fi.config.speed_settings.motion.use_satd_subpel;
-      if use_satd {
+      // In the regular search both stages use the same predictors.
+      // A zero SAD means every pixel agrees, so SATD is zero as well.
+      if use_satd && (extensive_search || best.rd.sad != 0) {
         best.rd = get_fullpel_mv_rd(
           fi,
           po,
@@ -616,8 +618,20 @@ pub fn estimate_motion<T: Pixel>(
       }
 
       sub_pixel_me(
-        fi, po, org_region, p_ref, lambda, pmv, mvx_min, mvx_max, mvy_min,
-        mvy_max, w, h, use_satd, &mut best, ref_frame,
+        fi,
+        po,
+        org_region,
+        &rec.frame.planes[0],
+        lambda,
+        pmv,
+        mvx_min,
+        mvx_max,
+        mvy_min,
+        mvy_max,
+        w,
+        h,
+        use_satd,
+        &mut best,
       );
     }
 
@@ -718,8 +732,9 @@ fn full_pixel_me<T: Pixel>(
     ssdec,
   );
 
-  let try_cands = |predictors: &[MotionVector],
-                   best: &mut MotionSearchResult| {
+  let mut previous_seed = None;
+  let mut try_cands = |predictors: &[MotionVector],
+                       best: &mut MotionSearchResult| {
     let mut results = get_best_predictor(
       fi,
       po,
@@ -736,6 +751,15 @@ fn full_pixel_me<T: Pixel>(
       w,
       h,
     );
+    // Different groups can pick the same starting vector. The
+    // previous diamond search already contributed its winner to best.
+    if extensive_search
+      && previous_seed == Some(results.mv)
+      && !results.is_empty()
+    {
+      return;
+    }
+    previous_seed = (!results.is_empty()).then_some(results.mv);
     fullpel_diamond_search(
       fi,
       po,
@@ -858,7 +882,7 @@ fn sub_pixel_me<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
   p_ref: &Plane<T>, lambda: u32, pmv: [MotionVector; 2], mvx_min: isize,
   mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize, h: usize,
-  use_satd: bool, best: &mut MotionSearchResult, ref_frame: RefType,
+  use_satd: bool, best: &mut MotionSearchResult,
 ) {
   subpel_diamond_search(
     fi,
@@ -876,7 +900,6 @@ fn sub_pixel_me<T: Pixel>(
     h,
     use_satd,
     best,
-    ref_frame,
   );
 }
 
@@ -889,7 +912,12 @@ fn get_best_predictor<T: Pixel>(
 ) -> MotionSearchResult {
   let mut best: MotionSearchResult = MotionSearchResult::empty();
 
-  for &init_mv in predictors.iter() {
+  // Neighbors often predict the same vector, especially on static blocks.
+  // Score each distinct predictor once, keeping the original tie order.
+  for (i, &init_mv) in predictors.iter().enumerate() {
+    if predictors[..i].contains(&init_mv) {
+      continue;
+    }
     let rd = get_fullpel_mv_rd(
       fi, po, org_region, p_ref, bit_depth, pmv, lambda, false, mvx_min,
       mvx_max, mvy_min, mvy_max, w, h, init_mv,
@@ -898,6 +926,9 @@ fn get_best_predictor<T: Pixel>(
     if rd.cost < best.rd.cost {
       best.mv = init_mv;
       best.rd = rd;
+      if rd.cost == 0 {
+        break;
+      }
     }
   }
 
@@ -961,11 +992,18 @@ fn fullpel_diamond_search<T: Pixel>(
   // Define the initial and the final scale (log2) of the diamond.
   let (mut diamond_radius_log2, diamond_radius_end_log2) = (1u8, 0u8);
 
-  loop {
+  // An exact prediction with zero rate is already optimal.
+  let mut previous = None;
+  while current.rd.cost != 0 {
     // Find the best candidate from the diamond pattern.
     let mut best_cand: MotionSearchResult = MotionSearchResult::empty();
     for &offset in &DIAMOND_R1_PATTERN {
       let cand_mv = current.mv + (offset << diamond_radius_log2);
+      // After recentering, the old center is strictly worse. All other
+      // candidates keep their original order, including ties.
+      if previous == Some(cand_mv) {
+        continue;
+      }
       let rd = get_fullpel_mv_rd(
         fi, po, org_region, p_ref, bit_depth, pmv, lambda, false, mvx_min,
         mvx_max, mvy_min, mvy_max, w, h, cand_mv,
@@ -986,6 +1024,7 @@ fn fullpel_diamond_search<T: Pixel>(
         diamond_radius_log2 -= 1;
       }
     } else {
+      previous = Some(current.mv);
       *current = best_cand;
     }
   }
@@ -1310,12 +1349,16 @@ fn uneven_multi_hex_search<T: Pixel>(
 #[profiling::function]
 fn subpel_diamond_search<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
-  _p_ref: &Plane<T>, bit_depth: usize, pmv: [MotionVector; 2], lambda: u32,
+  p_ref: &Plane<T>, bit_depth: usize, pmv: [MotionVector; 2], lambda: u32,
   mvx_min: isize, mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize,
   h: usize, use_satd: bool, current: &mut MotionSearchResult,
-  ref_frame: RefType,
 ) {
   use crate::util::Aligned;
+
+  // Avoid setting up the scratch plane for a perfect, zero-rate match.
+  if current.rd.cost == 0 {
+    return;
+  }
 
   // Motion compensation assembly has special requirements for edges
   let mc_w = w.next_power_of_two();
@@ -1336,11 +1379,18 @@ fn subpel_diamond_search<T: Pixel>(
   let (mut diamond_radius_log2, diamond_radius_end_log2) =
     (2u8, u8::from(!fi.allow_high_precision_mv));
 
-  loop {
+  // An exact prediction with zero rate is already optimal.
+  let mut previous = None;
+  while current.rd.cost != 0 {
     // Find the best candidate from the diamond pattern.
     let mut best_cand: MotionSearchResult = MotionSearchResult::empty();
     for &offset in &DIAMOND_R1_PATTERN_SUBPEL {
       let cand_mv = current.mv + (offset << diamond_radius_log2);
+      // After recentering, the old center is strictly worse. All other
+      // candidates keep their original order, including ties.
+      if previous == Some(cand_mv) {
+        continue;
+      }
 
       let rd = get_subpel_mv_rd(
         fi,
@@ -1358,7 +1408,8 @@ fn subpel_diamond_search<T: Pixel>(
         h,
         cand_mv,
         &mut tmp_region,
-        ref_frame,
+        p_ref,
+        current.rd.cost.min(best_cand.rd.cost),
       );
 
       if rd.cost < best_cand.rd.cost {
@@ -1375,6 +1426,7 @@ fn subpel_diamond_search<T: Pixel>(
         diamond_radius_log2 -= 1;
       }
     } else {
+      previous = Some(current.mv);
       *current = best_cand;
     }
   }
@@ -1413,7 +1465,7 @@ fn get_subpel_mv_rd<T: Pixel>(
   bit_depth: usize, pmv: [MotionVector; 2], lambda: u32, use_satd: bool,
   mvx_min: isize, mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize,
   h: usize, cand_mv: MotionVector, tmp_region: &mut PlaneRegionMut<T>,
-  ref_frame: RefType,
+  p_ref: &Plane<T>, best_cost: u64,
 ) -> MVCandidateRD {
   if (cand_mv.col as isize) < mvx_min
     || (cand_mv.col as isize) > mvx_max
@@ -1423,20 +1475,42 @@ fn get_subpel_mv_rd<T: Pixel>(
     return MVCandidateRD::empty();
   }
 
+  // Distortion is nonnegative. A vector whose signaling cost already
+  // ties or exceeds the best cost cannot win this strict comparison.
+  let rate = best_mv_rate(cand_mv, pmv, fi.allow_high_precision_mv);
+  let rate_cost = rate as u64 * lambda as u64;
+  if rate_cost >= best_cost {
+    return MVCandidateRD::empty();
+  }
+
+  // Subpixel search can land back on the integer grid. Within the
+  // visible plane, the filter would only copy the block. Preserve
+  // the existing edge-clamping path when the vector reaches padding.
+  if (cand_mv.row | cand_mv.col) & 7 == 0 {
+    let x = po.x + (cand_mv.col / 8) as isize;
+    let y = po.y + (cand_mv.row / 8) as isize;
+    if x >= 0
+      && y >= 0
+      && x as usize + w <= p_ref.cfg.width
+      && y as usize + h <= p_ref.cfg.height
+    {
+      let plane_ref = p_ref.region(Area::StartingAt { x, y });
+      return mv_rd_from_rate(
+        fi, rate_cost, use_satd, bit_depth, w, h, org_region, &plane_ref,
+      );
+    }
+  }
+
   let tmp_width = tmp_region.rect().width;
   let tmp_height = tmp_region.rect().height;
-  let tile_rect =
-    TileRect { x: 0, y: 0, width: tmp_width, height: tmp_height };
-
-  PredictionMode::NEWMV.predict_inter_single(
-    fi, tile_rect, 0, po, tmp_region,
-    // motion comp's w & h on edges can be different than distortion's
-    tmp_width, tmp_height, ref_frame, cand_mv,
+  // The search already resolved the reference plane and frame offset.
+  // At frame edges the prediction can be larger than the distortion region.
+  PredictionMode::predict_inter_from_plane(
+    fi, p_ref, po, tmp_region, tmp_width, tmp_height, cand_mv,
   );
   let plane_ref = tmp_region.as_const();
-  compute_mv_rd(
-    fi, pmv, lambda, use_satd, bit_depth, w, h, cand_mv, org_region,
-    &plane_ref,
+  mv_rd_from_rate(
+    fi, rate_cost, use_satd, bit_depth, w, h, org_region, &plane_ref,
   )
 }
 
@@ -1447,17 +1521,32 @@ fn compute_mv_rd<T: Pixel>(
   use_satd: bool, bit_depth: usize, w: usize, h: usize, cand_mv: MotionVector,
   plane_org: &PlaneRegion<'_, T>, plane_ref: &PlaneRegion<'_, T>,
 ) -> MVCandidateRD {
+  let rate = best_mv_rate(cand_mv, pmv, fi.allow_high_precision_mv);
+  mv_rd_from_rate(
+    fi,
+    rate as u64 * lambda as u64,
+    use_satd,
+    bit_depth,
+    w,
+    h,
+    plane_org,
+    plane_ref,
+  )
+}
+
+#[inline(always)]
+fn mv_rd_from_rate<T: Pixel>(
+  fi: &FrameInvariants<T>, rate_cost: u64, use_satd: bool, bit_depth: usize,
+  w: usize, h: usize, plane_org: &PlaneRegion<'_, T>,
+  plane_ref: &PlaneRegion<'_, T>,
+) -> MVCandidateRD {
   let sad = if use_satd {
     get_satd(plane_org, plane_ref, w, h, bit_depth, fi.cpu_feature_level)
   } else {
     get_sad(plane_org, plane_ref, w, h, bit_depth, fi.cpu_feature_level)
   };
 
-  let rate1 = get_mv_rate(cand_mv, pmv[0], fi.allow_high_precision_mv);
-  let rate2 = get_mv_rate(cand_mv, pmv[1], fi.allow_high_precision_mv);
-  let rate = rate1.min(rate2 + 1);
-
-  MVCandidateRD { cost: 256 * sad as u64 + rate as u64 * lambda as u64, sad }
+  MVCandidateRD { cost: 256 * sad as u64 + rate_cost, sad }
 }
 
 #[profiling::function]
@@ -1501,6 +1590,9 @@ fn full_search<T: Pixel>(
       if rd.cost < best.rd.cost {
         best.rd = rd;
         best.mv = mv;
+        if rd.cost == 0 {
+          return best;
+        }
       }
     }
   }
@@ -1520,4 +1612,37 @@ fn get_mv_rate(
 
   diff_to_rate(a.row - b.row, allow_high_precision_mv)
     + diff_to_rate(a.col - b.col, allow_high_precision_mv)
+}
+
+#[inline]
+fn best_mv_rate(
+  mv: MotionVector, pmv: [MotionVector; 2], high_precision: bool,
+) -> u32 {
+  let first = get_mv_rate(mv, pmv[0], high_precision);
+  // The second predictor costs one extra bit, so an identical one cannot win.
+  if pmv[0] == pmv[1] {
+    first
+  } else {
+    first.min(get_mv_rate(mv, pmv[1], high_precision) + 1)
+  }
+}
+
+#[test]
+fn motion_predictor_rate_matches_both_candidates() {
+  let vectors = [
+    MotionVector::default(),
+    MotionVector { row: -7, col: 1 },
+    MotionVector { row: 32, col: -19 },
+  ];
+  for high_precision in [false, true] {
+    for mv in vectors {
+      for a in vectors {
+        for b in vectors {
+          let expected = get_mv_rate(mv, a, high_precision)
+            .min(get_mv_rate(mv, b, high_precision) + 1);
+          assert_eq!(best_mv_rate(mv, [a, b], high_precision), expected);
+        }
+      }
+    }
+  }
 }
