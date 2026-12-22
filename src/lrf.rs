@@ -172,22 +172,38 @@ pub(crate) mod rust {
   use crate::util::CastFromPrimitive;
   use crate::Pixel;
 
+  // Minimum lengths for the output rows and the two integral images.
+  #[inline]
+  fn sgrproj_box_ab_lengths(
+    stripe_w: usize, y: usize, iimg_stride: usize, d: usize,
+  ) -> Option<(usize, usize)> {
+    let end_x = stripe_w.checked_add(2)?;
+    let bottom_row = y.checked_add(d)?.checked_mul(iimg_stride)?;
+    let iimg_len = bottom_row.checked_add(end_x)?.checked_add(d)?;
+    Some((end_x, iimg_len))
+  }
+
   #[inline(always)]
   pub(crate) fn sgrproj_box_ab_internal<const BD: usize>(
     r: usize, af: &mut [u32], bf: &mut [u32], iimg: &[u32], iimg_sq: &[u32],
     iimg_stride: usize, start_x: usize, y: usize, stripe_w: usize, s: u32,
   ) {
+    assert!(matches!(r, 1 | 2));
     let d: usize = r * 2 + 1;
     let n: usize = d * d;
     let one_over_n = if r == 1 { 455 } else { 164 };
 
-    assert!(iimg.len() > (y + d) * iimg_stride + stripe_w + 1 + d);
-    assert!(iimg_sq.len() > (y + d) * iimg_stride + stripe_w + 1 + d);
-    assert!(af.len() > stripe_w + 1);
-    assert!(bf.len() > stripe_w + 1);
+    let (end_x, iimg_len) =
+      sgrproj_box_ab_lengths(stripe_w, y, iimg_stride, d)
+        .expect("SGR box dimensions overflow");
+    assert!(iimg.len() >= iimg_len);
+    assert!(iimg_sq.len() >= iimg_len);
+    assert!(af.len() >= end_x);
+    assert!(bf.len() >= end_x);
 
-    for x in start_x..stripe_w + 2 {
-      // SAFETY: We perform the bounds checks above, once for the whole loop
+    for x in start_x..end_x {
+      // SAFETY: x is below end_x for both outputs. The bottom-right
+      // index is at most iimg_len - 1, computed without overflow above.
       unsafe {
         let sum = get_integral_square(iimg, iimg_stride, x, y, d);
         let ssq = get_integral_square(iimg_sq, iimg_stride, x, y, d);
@@ -339,6 +355,37 @@ pub(crate) mod rust {
       *o1 = (vo + (1 << shifto >> 1)) >> shifto;
     }
   }
+
+  #[cfg(test)]
+  mod test {
+    use super::*;
+
+    #[test]
+    fn sgrproj_box_ab_exact_lengths() {
+      // Process just the scalar tail of a row for both filter radii.
+      for r in [1, 2] {
+        let d = 2 * r + 1;
+        let iimg = vec![0; (1 + d) * 16 + 10 + d];
+        let mut af = [0; 10];
+        let mut bf = [1; 10];
+        sgrproj_box_ab_internal::<8>(
+          r, &mut af, &mut bf, &iimg, &iimg, 16, 8, 1, 8, 0,
+        );
+        assert_eq!(af, [0, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+        assert_eq!(bf, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+      }
+    }
+
+    #[test]
+    fn sgrproj_box_ab_length_overflow() {
+      let max = usize::MAX;
+      assert_eq!(sgrproj_box_ab_lengths(max, 0, 16, 3), None);
+      assert_eq!(sgrproj_box_ab_lengths(8, max, 16, 3), None);
+      assert_eq!(sgrproj_box_ab_lengths(8, 0, max, 3), None);
+      assert_eq!(sgrproj_box_ab_lengths(max - 2, 0, 16, 3), None);
+      assert_eq!(sgrproj_box_ab_lengths(max - 3, 0, 0, 3), None);
+    }
+  }
 }
 
 #[inline(always)]
@@ -362,7 +409,8 @@ fn sgrproj_sum_finish<const BD: usize>(
 }
 
 // Using an integral image, compute the sum of a square region
-// SAFETY: The size of `iimg` must be at least `(y + size) * stride + x + size`
+// SAFETY: `(y + size) * stride + x + size` must fit in usize and be
+// strictly less than iimg.len().
 #[inline(always)]
 unsafe fn get_integral_square(
   iimg: &[u32], stride: usize, x: usize, y: usize, size: usize,
