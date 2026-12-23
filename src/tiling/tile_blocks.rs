@@ -73,7 +73,7 @@ macro_rules! tile_blocks_common {
       }
 
       pub fn subregion(
-        &mut self,
+        &self,
         x: usize,
         y: usize,
         cols: usize,

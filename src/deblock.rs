@@ -1332,6 +1332,77 @@ pub fn deblock_plane<T: Pixel>(
     >> ydec
     << ydec; // Clippy can go suck an egg
 
+  // Split only large planes. Keep the interleaved traversal for small
+  // frames and single-threaded builds, where it has better locality.
+  #[cfg(all(
+    feature = "threading",
+    not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+  ))]
+  if (rows >> ydec) * (cols >> xdec) >= 64 * 1024
+    && rayon::current_num_threads() > 1
+  {
+    // Vertical edges touch four rows, but can span multiple columns.
+    // Each worker owns a disjoint band of complete rows. The second
+    // pass runs only after all vertical edges are done, and owns complete
+    // columns instead. The bands never cut across a filter's taps.
+    const BAND: usize = 16;
+    let height = rows >> ydec;
+    let width = cols >> xdec;
+    (0..height.div_ceil(BAND)).into_par_iter().for_each(|i| {
+      let start = i * BAND;
+      let count = BAND.min(height - start);
+      let mut view = p.home();
+      let mut band = view.subregion_mut(Area::Rect {
+        x: 0,
+        y: (start * MI_SIZE) as isize,
+        width: rect.width,
+        height: count * MI_SIZE,
+      });
+      let grid = blocks.subregion(0, start << ydec, cols, count << ydec);
+      for y in (0..count << ydec).step_by(1 << ydec) {
+        for x in (1 << xdec..cols).step_by(1 << xdec) {
+          filter_v_edge(
+            deblock,
+            &grid,
+            TileBlockOffset(BlockOffset { x, y }),
+            &mut band,
+            pli,
+            bd,
+            xdec,
+            ydec,
+          );
+        }
+      }
+    });
+    (0..width.div_ceil(BAND)).into_par_iter().for_each(|i| {
+      let start = i * BAND;
+      let count = BAND.min(width - start);
+      let mut view = p.home();
+      let mut band = view.subregion_mut(Area::Rect {
+        x: (start * MI_SIZE) as isize,
+        y: 0,
+        width: count * MI_SIZE,
+        height: rect.height,
+      });
+      let grid = blocks.subregion(start << xdec, 0, count << xdec, rows);
+      for y in (1 << ydec..rows).step_by(1 << ydec) {
+        for x in (0..count << xdec).step_by(1 << xdec) {
+          filter_h_edge(
+            deblock,
+            &grid,
+            TileBlockOffset(BlockOffset { x, y }),
+            &mut band,
+            pli,
+            bd,
+            xdec,
+            ydec,
+          );
+        }
+      }
+    });
+    return;
+  }
+
   // vertical edge filtering leads horizontal by one full MI-sized
   // row (and horizontal filtering doesn't happen along the upper
   // edge).  Unroll to avoid corner-cases.
@@ -1664,5 +1735,49 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       fi.sequence.bit_depth,
       fi.sequence.chroma_sampling == Cs400,
     )
+  }
+}
+
+#[test]
+fn parallel_deblock_matches_interleaved_filter() {
+  use crate::frame::Plane;
+  use std::assert_eq;
+
+  let deblock = DeblockState { levels: [36; 4], ..Default::default() };
+  // Crop in the final bands on both axes. The visible samples have small
+  // steps across transform boundaries so this exercises both filters.
+  for (pli, xdec, ydec) in [(0, 0, 0), (1, 1, 1), (2, 1, 0)] {
+    let (w, h) = (1088, 1088);
+    let blocks =
+      FrameBlocks::new((w << xdec) / MI_SIZE, (h << ydec) / MI_SIZE);
+    let mut input = Plane::<u16>::new(w, h, xdec, ydec, 0, 0);
+    let mut region = PlaneRegionMut::new_from_plane(&mut input);
+    for (y, row) in region.rows_iter_mut().enumerate() {
+      for (x, sample) in row.iter_mut().enumerate() {
+        *sample = 480 + ((x / 64 + y / 64) % 2) as u16 * 12;
+      }
+    }
+    let run = |threads| {
+      let mut plane = input.clone();
+      rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(|| {
+          deblock_plane(
+            &deblock,
+            &mut PlaneRegionMut::new_from_plane(&mut plane),
+            pli,
+            &blocks.as_tile_blocks(),
+            (w << xdec) - 9,
+            (h << ydec) - 13,
+            10,
+          )
+        });
+      plane
+    };
+    let serial = run(1);
+    assert!(serial.data_origin() != input.data_origin());
+    assert_eq!(serial.data_origin(), run(4).data_origin());
   }
 }
