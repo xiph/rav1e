@@ -175,6 +175,8 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       ),
       me_stats: frame_me_stats
         .iter_mut()
+        // Still pictures have no motion vectors.
+        .filter(|fmvs| fmvs.cols != 0)
         .map(|fmvs| {
           TileMEStatsMut::new(
             fmvs,
