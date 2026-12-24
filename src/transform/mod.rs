@@ -14,6 +14,7 @@
 pub mod forward_shared;
 
 pub use self::forward::forward_transform;
+#[cfg(any(test, feature = "bench"))]
 pub use self::inverse::inverse_transform_add;
 
 use crate::context::MI_SIZE_LOG2;

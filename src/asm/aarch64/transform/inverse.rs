@@ -15,8 +15,9 @@ use crate::{Pixel, PixelType};
 
 use crate::asm::shared::transform::inverse::*;
 
-pub fn inverse_transform_add<T: Pixel>(
-  input: &[T::Coeff], output: &mut PlaneRegionMut<'_, T>, eob: u16,
+// The assembly kernels use the aligned input as scratch storage.
+pub(crate) fn inverse_transform_add_mut<T: Pixel>(
+  input: &mut [T::Coeff], output: &mut PlaneRegionMut<'_, T>, eob: u16,
   tx_size: TxSize, tx_type: TxType, bd: usize, cpu: CpuFeatureLevel,
 ) {
   match T::type_enum() {
