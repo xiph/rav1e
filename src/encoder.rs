@@ -1351,6 +1351,13 @@ fn write_key_frame_obus<T: Pixel>(
   Ok(())
 }
 
+/// A zero residual transforms to zero for every transform type.
+#[inline]
+fn zero_residual(residual: &[i16]) -> bool {
+  static ZERO: [i16; 64 * 64] = [0; 64 * 64];
+  residual[0] == 0 && residual == &ZERO[..residual.len()]
+}
+
 /// Write into `dst` the difference between the blocks at `src1` and `src2`
 fn diff<T: Pixel>(
   dst: &mut [MaybeUninit<i16>], src1: &PlaneRegion<'_, T>,
@@ -1391,6 +1398,56 @@ fn get_qidx<T: Pixel>(
     qidx = clamp((qidx as i16) + delta, 0, 255) as u8;
   }
   qidx
+}
+
+// Each tile processes only one transform at a time. Keep the maximum-size
+// scratch buffers off the stack and reuse them for all its blocks.
+struct TxBuffers<C: Coefficient> {
+  residual: Aligned<[MaybeUninit<i16>; 64 * 64]>,
+  coeffs: Aligned<[MaybeUninit<C>; 64 * 64]>,
+  qcoeffs: Aligned<[MaybeUninit<C>; 32 * 32]>,
+  rcoeffs: Aligned<[MaybeUninit<C>; 32 * 32]>,
+}
+
+impl<C: Coefficient> TxBuffers<C> {
+  #[cold]
+  fn new() -> Box<Self> {
+    Box::new(Self {
+      residual: Aligned::uninit_array(),
+      coeffs: Aligned::uninit_array(),
+      qcoeffs: Aligned::uninit_array(),
+      rcoeffs: Aligned::uninit_array(),
+    })
+  }
+}
+
+// Coefficient does not require Send. Use concrete slots so the tile can
+// move between workers. Only the slot for the active bit depth is allocated.
+#[derive(Default)]
+pub(crate) struct TxScratch {
+  low: Option<Box<TxBuffers<i16>>>,
+  high: Option<Box<TxBuffers<i32>>>,
+}
+
+impl fmt::Debug for TxScratch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TxScratch").finish_non_exhaustive()
+  }
+}
+
+impl TxScratch {
+  #[inline]
+  fn get<T: Pixel>(&mut self) -> &mut TxBuffers<T::Coeff> {
+    // Both the slot and the coefficient type are known at monomorphization.
+    let slot: &mut dyn std::any::Any = match T::type_enum() {
+      PixelType::U8 => &mut self.low,
+      PixelType::U16 => &mut self.high,
+    };
+    slot
+      .downcast_mut::<Option<Box<TxBuffers<T::Coeff>>>>()
+      .unwrap()
+      .get_or_insert_with(TxBuffers::new)
+  }
 }
 
 /// For a transform block,
@@ -1507,18 +1564,8 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   }
 
   let coded_tx_area = av1_get_coded_tx_size(tx_size).area();
-  let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
-  let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
-  let mut qcoeffs =
-    Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
-  let mut rcoeffs =
-    Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
-  let residual = &mut residual.data[..tx_size.area()];
-  let coeffs = &mut coeffs.data[..tx_size.area()];
-  let qcoeffs = init_slice_repeat_mut(
-    &mut qcoeffs.data[..coded_tx_area],
-    T::Coeff::cast_from(0),
-  );
+  let TxBuffers { residual, coeffs, qcoeffs, rcoeffs } =
+    ts.tx_scratch.get::<T>();
   let rcoeffs = &mut rcoeffs.data[..coded_tx_area];
 
   let (visible_tx_w, visible_tx_h) = clip_visible_bsize(
@@ -1529,6 +1576,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     (frame_bo.0.y << MI_SIZE_LOG2) >> ydec,
   );
 
+  let residual = &mut residual.data[..tx_size.area()];
   if visible_tx_w != 0 && visible_tx_h != 0 {
     diff(
       residual,
@@ -1538,22 +1586,34 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     residual.fill(MaybeUninit::new(0));
   }
-  // SAFETY: `diff()` inits `tx_size.area()` elements when it matches size of `subregion(area)`
+  // SAFETY: Both branches initialize every sample of the transform.
   let residual = unsafe { slice_assume_init_mut(residual) };
 
-  forward_transform(
-    residual,
-    coeffs,
-    tx_size.width(),
-    tx_size,
-    tx_type,
-    fi.sequence.bit_depth,
-    fi.cpu_feature_level,
-  );
-  // SAFETY: forward_transform initialized coeffs
-  let coeffs = unsafe { slice_assume_init_mut(coeffs) };
-
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  // Reuse the contiguous difference buffer, so a failed check does not
+  // require a second visit to the input and prediction. A zero block
+  // still needs the normal skip symbol and context updates below.
+  let (coeffs, qcoeffs, eob) = if zero_residual(residual) {
+    (&mut [][..], &mut [][..], 0)
+  } else {
+    let coeffs = &mut coeffs.data[..tx_size.area()];
+    forward_transform(
+      residual,
+      coeffs,
+      tx_size.width(),
+      tx_size,
+      tx_type,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
+    // SAFETY: forward_transform initialized coeffs.
+    let coeffs = unsafe { slice_assume_init_mut(coeffs) };
+    let qcoeffs = init_slice_repeat_mut(
+      &mut qcoeffs.data[..coded_tx_area],
+      T::Coeff::cast_from(0),
+    );
+    let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+    (coeffs, qcoeffs, eob)
+  };
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
@@ -1585,34 +1645,25 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     true
   };
 
-  // Reconstruct
-  dequantize(
-    qidx,
-    qcoeffs,
-    eob,
-    rcoeffs,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[p],
-    fi.ac_delta_q[p],
-    fi.cpu_feature_level,
-  );
-  // SAFETY: dequantize initialized rcoeffs
-  let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
-
-  if eob == 0 {
-    // All zero coefficients is a no-op
-  } else if !fi.use_tx_domain_distortion || need_recon_pixel {
-    inverse_transform_add(
-      rcoeffs,
-      &mut rec.subregion_mut(area),
+  // With no nonzero coefficients, the whole transform contributes to
+  // distortion as a zero reconstruction. No dequantized buffer is needed.
+  let rcoeffs = if eob == 0 {
+    &mut [][..]
+  } else {
+    dequantize(
+      qidx,
+      qcoeffs,
       eob,
+      rcoeffs,
       tx_size,
-      tx_type,
       fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
       fi.cpu_feature_level,
     );
-  }
+    // SAFETY: dequantize initialized the entire coded region.
+    unsafe { slice_assume_init_mut(rcoeffs) }
+  };
 
   let tx_dist =
     if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
@@ -1651,11 +1702,24 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         w.add_bits_frac(estimated_rate as u32);
       }
 
-      let bias = distortion_scale(fi, ts.to_frame_block_offset(tx_bo), bsize);
+      let bias = distortion_scale(fi, frame_bo, bsize);
       RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
     } else {
       ScaledDistortion::zero()
     };
+
+  // Only now may the inverse transform overwrite the coefficients.
+  if eob != 0 && (!fi.use_tx_domain_distortion || need_recon_pixel) {
+    inverse::inverse_transform_add_mut(
+      rcoeffs,
+      &mut rec.subregion_mut(area),
+      eob,
+      tx_size,
+      tx_type,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
+  }
 
   (has_coeff, tx_dist)
 }
@@ -3847,6 +3911,38 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn exact_prediction_checks_every_sample() {
+    let mut residual = [0i16; 64 * 64];
+    for len in [16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+      let samples = &mut residual[..len];
+      assert!(zero_residual(samples));
+      for pos in [0, len / 2, len - 1] {
+        for difference in [-4095, -1, 1, 4095] {
+          samples[pos] = difference;
+          assert!(!zero_residual(samples));
+        }
+        samples[pos] = 0;
+      }
+    }
+  }
+
+  #[test]
+  fn transform_scratch_reuses_aligned_storage() {
+    fn check<T: Pixel>() {
+      let mut scratch = TxScratch::default();
+      let buf = scratch.get::<T>();
+      let ptr = buf.residual.data.as_ptr();
+      assert_eq!(ptr as usize % 64, 0);
+      assert_eq!(buf.coeffs.data.as_ptr() as usize % 64, 0);
+      assert_eq!(buf.qcoeffs.data.as_ptr() as usize % 64, 0);
+      assert_eq!(buf.rcoeffs.data.as_ptr() as usize % 64, 0);
+      assert_eq!(scratch.get::<T>().residual.data.as_ptr(), ptr);
+    }
+    check::<u8>();
+    check::<u16>();
+  }
 
   #[test]
   fn check_partition_types_order() {

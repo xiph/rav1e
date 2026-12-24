@@ -9,16 +9,37 @@
 
 cfg_if::cfg_if! {
   if #[cfg(nasm_x86_64)] {
-    pub use crate::asm::x86::transform::inverse::*;
+    pub(crate) use crate::asm::x86::transform::inverse::inverse_transform_add_mut;
   } else if #[cfg(asm_neon)] {
-    pub use crate::asm::aarch64::transform::inverse::*;
+    pub(crate) use crate::asm::aarch64::transform::inverse::inverse_transform_add_mut;
   } else {
     pub use self::rust::*;
+    pub(crate) use self::rust::inverse_transform_add as inverse_transform_add_mut;
   }
 }
 
 use crate::tiling::PlaneRegionMut;
 use crate::util::*;
+
+// Preserve the read-only interface for callers that retain their input.
+// The encoder owns aligned scratch space and uses the mutable path directly.
+#[cfg(any(nasm_x86_64, asm_neon))]
+pub fn inverse_transform_add<T: Pixel>(
+  input: &[T::Coeff], output: &mut PlaneRegionMut<'_, T>, eob: u16,
+  tx_size: TxSize, tx_type: TxType, bd: usize,
+  cpu: crate::cpu_features::CpuFeatureLevel,
+) {
+  let len = tx_size.width().min(32) * tx_size.height().min(32);
+  let mut copy =
+    Aligned::<[std::mem::MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
+  let copy = &mut copy.data[..len];
+  for (dst, &src) in copy.iter_mut().zip(&input[..len]) {
+    dst.write(src);
+  }
+  // SAFETY: Both slices have length len and the loop initialized every item.
+  let copy = unsafe { slice_assume_init_mut(copy) };
+  inverse_transform_add_mut(copy, output, eob, tx_size, tx_type, bd, cpu);
+}
 
 // TODO: move 1d txfm code to rust module.
 

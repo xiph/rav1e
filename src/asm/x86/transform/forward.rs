@@ -265,7 +265,12 @@ unsafe fn round_shift_array_avx2(arr: &mut [I32X8], bit: i8) {
 
 #[allow(clippy::identity_op, clippy::erasing_op)]
 #[target_feature(enable = "avx2")]
-unsafe fn forward_transform_avx2<T: Coefficient>(
+#[inline(never)]
+unsafe fn forward_transform_avx2<
+  T: Coefficient,
+  const N: usize,
+  const LEN: usize,
+>(
   input: &[i16], output: &mut [MaybeUninit<T>], stride: usize,
   tx_size: TxSize, tx_type: TxType, bd: usize,
 ) {
@@ -281,7 +286,7 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
   let col_class = SizeClass1D::from_length(txfm_size_col);
   let row_class = SizeClass1D::from_length(txfm_size_row);
 
-  let mut tmp: Aligned<[I32X8; 64 * 64 / 8]> = Aligned::uninitialized();
+  let mut tmp: Aligned<[I32X8; N]> = Aligned::uninitialized();
   let buf = &mut tmp.data[..txfm_size_col * (txfm_size_row / 8).max(1)];
   let cfg = Txfm2DFlipCfg::fwd(tx_type, tx_size, bd);
 
@@ -304,7 +309,7 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
     }
 
     // Avoid zero initialization
-    let tx_in = &mut [MaybeUninit::<I32X8>::uninit(); 64][..txfm_size_row];
+    let tx_in = &mut [MaybeUninit::<I32X8>::uninit(); LEN][..txfm_size_row];
 
     if cfg.ud_flip {
       // flip upside down
@@ -449,7 +454,17 @@ pub fn forward_transform<T: Coefficient>(
   if cpu >= CpuFeatureLevel::AVX2 {
     // SAFETY: Calls Assembly code.
     unsafe {
-      forward_transform_avx2(input, output, stride, tx_size, tx_type, bd);
+      // Keep the common small transforms below the stack probe threshold.
+      // Four-row transforms use one full group of eight SIMD lanes.
+      if tx_size.width() <= 16 && tx_size.height() <= 16 {
+        forward_transform_avx2::<T, { 16 * 16 / 8 }, 16>(
+          input, output, stride, tx_size, tx_type, bd,
+        );
+      } else {
+        forward_transform_avx2::<T, { 64 * 64 / 8 }, 64>(
+          input, output, stride, tx_size, tx_type, bd,
+        );
+      }
     }
   } else {
     rust::forward_transform(input, output, stride, tx_size, tx_type, bd, cpu);
