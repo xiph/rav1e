@@ -268,7 +268,12 @@ unsafe fn round_shift_array_neon(arr: &mut [I32X8], bit: i8) {
 }
 
 #[allow(clippy::identity_op, clippy::erasing_op)]
-unsafe fn forward_transform_neon<T: Coefficient>(
+#[inline(never)]
+unsafe fn forward_transform_neon<
+  T: Coefficient,
+  const N: usize,
+  const LEN: usize,
+>(
   input: &[i16], output: &mut [MaybeUninit<T>], stride: usize,
   tx_size: TxSize, tx_type: TxType, bd: usize,
 ) {
@@ -284,7 +289,7 @@ unsafe fn forward_transform_neon<T: Coefficient>(
   let col_class = SizeClass1D::from_length(txfm_size_col);
   let row_class = SizeClass1D::from_length(txfm_size_row);
 
-  let mut buf = Aligned::new([MaybeUninit::<I32X8>::uninit(); 64 * 64 / 8]);
+  let mut buf = Aligned::new([MaybeUninit::<I32X8>::uninit(); N]);
   let buf = &mut buf.data[..txfm_size_col * (txfm_size_row / 8).max(1)];
   let cfg = Txfm2DFlipCfg::fwd(tx_type, tx_size, bd);
 
@@ -306,7 +311,7 @@ unsafe fn forward_transform_neon<T: Coefficient>(
 
     // Avoid zero initialization
     let col_coeffs =
-      &mut [MaybeUninit::<I32X8>::uninit(); 64][..txfm_size_row];
+      &mut [MaybeUninit::<I32X8>::uninit(); LEN][..txfm_size_row];
 
     if cfg.ud_flip {
       // flip upside down
@@ -453,7 +458,17 @@ pub fn forward_transform<T: Coefficient>(
   if cpu >= CpuFeatureLevel::NEON {
     // SAFETY: Calls Assembly code.
     unsafe {
-      forward_transform_neon(input, output, stride, tx_size, tx_type, bd);
+      // Keep the common small transforms below the stack probe threshold.
+      // Four-row transforms use one full group of eight SIMD lanes.
+      if tx_size.width() <= 16 && tx_size.height() <= 16 {
+        forward_transform_neon::<T, { 16 * 16 / 8 }, 16>(
+          input, output, stride, tx_size, tx_type, bd,
+        );
+      } else {
+        forward_transform_neon::<T, { 64 * 64 / 8 }, 64>(
+          input, output, stride, tx_size, tx_type, bd,
+        );
+      }
     }
   } else {
     rust::forward_transform(input, output, stride, tx_size, tx_type, bd, cpu);

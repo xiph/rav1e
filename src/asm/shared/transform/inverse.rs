@@ -9,6 +9,7 @@
 
 use crate::tiling::PlaneRegionMut;
 use crate::util::*;
+#[cfg(test)]
 use std::mem::MaybeUninit;
 
 // Note: Input coeffs are mutable since the assembly uses them as a scratchpad
@@ -19,57 +20,40 @@ pub type InvTxfmHBDFunc =
   unsafe extern fn(*mut u16, libc::ptrdiff_t, *mut i16, i32, i32);
 
 pub fn call_inverse_func<T: Pixel>(
-  func: InvTxfmFunc, input: &[T::Coeff], output: &mut PlaneRegionMut<'_, T>,
-  eob: u16, width: usize, height: usize, bd: usize,
+  func: InvTxfmFunc, input: &mut [T::Coeff],
+  output: &mut PlaneRegionMut<'_, T>, eob: u16, width: usize, height: usize,
+  bd: usize,
 ) {
   debug_assert!(bd == 8);
 
-  // Only use at most 32 columns and 32 rows of input coefficients.
-  let input: &[T::Coeff] = &input[..width.min(32) * height.min(32)];
-
-  let mut copied = Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
-
-  // Convert input to 16-bits.
-  // TODO: Remove by changing inverse assembly to not overwrite its input
-  for (a, b) in copied.data.iter_mut().zip(input) {
-    a.write(*b);
-  }
-
-  // perform the inverse transform
-  // SAFETY: Calls Assembly code.
+  let input = &mut input[..width.min(32) * height.min(32)];
+  assert_eq!(input.as_ptr() as usize % 64, 0);
+  // SAFETY: The caller grants exclusive access to the aligned, initialized
+  // coded region. The selected kernel may overwrite those coefficients.
   unsafe {
     func(
       output.data_ptr_mut() as *mut _,
       output.plane_cfg.stride as isize,
-      copied.data.as_mut_ptr() as *mut _,
+      input.as_mut_ptr() as *mut _,
       eob as i32 - 1,
     );
   }
 }
 
 pub fn call_inverse_hbd_func<T: Pixel>(
-  func: InvTxfmHBDFunc, input: &[T::Coeff],
+  func: InvTxfmHBDFunc, input: &mut [T::Coeff],
   output: &mut PlaneRegionMut<'_, T>, eob: u16, width: usize, height: usize,
   bd: usize,
 ) {
-  // Only use at most 32 columns and 32 rows of input coefficients.
-  let input: &[T::Coeff] = &input[..width.min(32) * height.min(32)];
-
-  let mut copied = Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
-
-  // Convert input to 16-bits.
-  // TODO: Remove by changing inverse assembly to not overwrite its input
-  for (a, b) in copied.data.iter_mut().zip(input) {
-    a.write(*b);
-  }
-
-  // perform the inverse transform
-  // SAFETY: Calls Assembly code.
+  let input = &mut input[..width.min(32) * height.min(32)];
+  assert_eq!(input.as_ptr() as usize % 64, 0);
+  // SAFETY: The caller grants exclusive access to the aligned, initialized
+  // coded region. The selected kernel may overwrite those coefficients.
   unsafe {
     func(
       output.data_ptr_mut() as *mut _,
       T::to_asm_stride(output.plane_cfg.stride),
-      copied.data.as_mut_ptr() as *mut _,
+      input.as_mut_ptr() as *mut _,
       eob as i32 - 1,
       (1 << bd) - 1,
     );
@@ -176,15 +160,7 @@ pub mod test {
       let eob: u16 = pick_eob(freq, tx_size, tx_type, sub_h);
       let mut rust_dst = dst.clone();
 
-      inverse_transform_add(
-        freq,
-        &mut dst.as_region_mut(),
-        eob,
-        tx_size,
-        tx_type,
-        bit_depth,
-        cpu,
-      );
+      // Compute the reference before the optimized path reuses freq.
       inverse_transform_add(
         freq,
         &mut rust_dst.as_region_mut(),
@@ -193,6 +169,15 @@ pub mod test {
         tx_type,
         bit_depth,
         CpuFeatureLevel::RUST,
+      );
+      inverse::inverse_transform_add_mut(
+        freq,
+        &mut dst.as_region_mut(),
+        eob,
+        tx_size,
+        tx_type,
+        bit_depth,
+        cpu,
       );
       assert_eq!(rust_dst.data_origin(), dst.data_origin());
     }
