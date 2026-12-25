@@ -201,16 +201,6 @@ impl Config {
   }
 }
 
-fn check_tile_log2(n: usize) -> bool {
-  let tile_log2 = TilingInfo::tile_log2(1, n);
-  if tile_log2.is_none() {
-    return false;
-  }
-  let tile_log2 = tile_log2.unwrap();
-
-  ((1 << tile_log2) - n) == 0 || n == 0
-}
-
 impl Config {
   pub(crate) fn new_inner<T: Pixel>(
     &self,
@@ -355,10 +345,11 @@ impl Config {
       });
     }
 
-    if !check_tile_log2(config.tile_cols) {
+    // 0 means the number of tiles is chosen automatically
+    if config.tile_cols != 0 && !config.tile_cols.is_power_of_two() {
       return Err(InvalidTileCols(config.tile_cols));
     }
-    if !check_tile_log2(config.tile_rows) {
+    if config.tile_rows != 0 && !config.tile_rows.is_power_of_two() {
       return Err(InvalidTileRows(config.tile_rows));
     }
 

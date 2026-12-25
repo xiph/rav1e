@@ -2379,3 +2379,19 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[test]
+fn tile_counts_must_be_zero_or_a_power_of_two() {
+  let validate = |tile_cols, tile_rows| {
+    let enc = EncoderConfig { tile_cols, tile_rows, ..Default::default() };
+    Config::new().with_encoder_config(enc).validate()
+  };
+  for n in [0, 1, 2, 4, 8, 64] {
+    assert_eq!(validate(n, 0), Ok(()));
+    assert_eq!(validate(0, n), Ok(()));
+  }
+  for n in [3, 5, 6, 7, 12, 63, usize::MAX] {
+    assert_eq!(validate(n, 0), Err(InvalidConfig::InvalidTileCols(n)));
+    assert_eq!(validate(0, n), Err(InvalidConfig::InvalidTileRows(n)));
+  }
+}
