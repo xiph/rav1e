@@ -393,13 +393,16 @@ fn run() -> Result<(), error::CliError> {
     Ok(d) => d,
   };
   let video_info = y4m_dec.get_video_details();
+  if !cli.override_time_base {
+    cli.enc.time_base = video_info.time_base;
+  }
   let y4m_enc = cli.io.rec.map(|rec| {
     y4m::encode(
       video_info.width,
       video_info.height,
       y4m::Ratio::new(
-        video_info.time_base.den as usize,
-        video_info.time_base.num as usize,
+        cli.enc.time_base.den as usize,
+        cli.enc.time_base.num as usize,
       ),
     )
     .with_colorspace(y4m_dec.get_colorspace())
@@ -422,10 +425,6 @@ fn run() -> Result<(), error::CliError> {
   // as it is the default for the Y4M format.
   if !cli.color_range_specified {
     cli.enc.pixel_range = PixelRange::Limited;
-  }
-
-  if !cli.override_time_base {
-    cli.enc.time_base = video_info.time_base;
   }
 
   if cli.photon_noise > 0 && cli.enc.film_grain_params.is_none() {
@@ -535,7 +534,7 @@ fn run() -> Result<(), error::CliError> {
   }
 
   let progress = ProgressInfo::new(
-    Rational { num: video_info.time_base.den, den: video_info.time_base.num },
+    Rational { num: cli.enc.time_base.den, den: cli.enc.time_base.num },
     if cli.limit == 0 { None } else { Some(cli.limit) },
     cli.metrics_enabled,
   );
