@@ -12,7 +12,9 @@ use thiserror::Error;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::Arc;
 
-use crate::api::{ChromaSampling, Context, ContextInner, PixelRange};
+use crate::api::{
+  ChromaSampling, Context, ContextInner, PixelRange, Rational,
+};
 use crate::util::Pixel;
 
 mod encoder;
@@ -320,16 +322,7 @@ impl Config {
       return Err(InvalidHeight(config.height));
     }
 
-    if config.sample_aspect_ratio.num == 0 {
-      return Err(InvalidAspectRatioNum(
-        config.sample_aspect_ratio.num as usize,
-      ));
-    }
-    if config.sample_aspect_ratio.den == 0 {
-      return Err(InvalidAspectRatioDen(
-        config.sample_aspect_ratio.den as usize,
-      ));
-    }
+    validate_sample_aspect_ratio(config.sample_aspect_ratio)?;
 
     let (render_width, render_height) = config.render_size();
     if render_width == 0 || render_width > u16::MAX as usize {
@@ -362,18 +355,7 @@ impl Config {
       return Err(InvalidTileRows(config.tile_rows));
     }
 
-    if config.time_base.num == 0 || config.time_base.num > u32::MAX as u64 {
-      return Err(InvalidFrameRateNum {
-        actual: config.time_base.num,
-        max: u32::MAX as u64,
-      });
-    }
-    if config.time_base.den == 0 || config.time_base.den > u32::MAX as u64 {
-      return Err(InvalidFrameRateDen {
-        actual: config.time_base.den,
-        max: u32::MAX as u64,
-      });
-    }
+    validate_time_base(config.time_base)?;
 
     if let Some(delay) = config.reservoir_frame_delay {
       if !(12..=131_072).contains(&delay) {
@@ -455,4 +437,33 @@ impl Config {
 
     Ok(seq.tiling)
   }
+}
+
+/// Checks a sample aspect ratio on its own. `Config::validate()` also checks
+/// the render size that results from it.
+pub(crate) const fn validate_sample_aspect_ratio(
+  sample_aspect_ratio: Rational,
+) -> Result<(), InvalidConfig> {
+  let Rational { num, den } = sample_aspect_ratio;
+  if num == 0 {
+    return Err(InvalidConfig::InvalidAspectRatioNum(num as usize));
+  }
+  if den == 0 {
+    return Err(InvalidConfig::InvalidAspectRatioDen(den as usize));
+  }
+  Ok(())
+}
+
+pub(crate) const fn validate_time_base(
+  time_base: Rational,
+) -> Result<(), InvalidConfig> {
+  let Rational { num, den } = time_base;
+  let max = u32::MAX as u64;
+  if num == 0 || num > max {
+    return Err(InvalidConfig::InvalidFrameRateNum { actual: num, max });
+  }
+  if den == 0 || den > max {
+    return Err(InvalidConfig::InvalidFrameRateDen { actual: den, max });
+  }
+  Ok(())
 }
