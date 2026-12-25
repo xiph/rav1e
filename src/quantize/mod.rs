@@ -156,6 +156,43 @@ const fn divu_pair(x: u32, d: (u32, u32, u32)) -> u32 {
   (((a * x + b) >> 32) >> shift) as u32
 }
 
+/// Return the largest scan index `iscan[k]` over all `k` such that
+/// `abs(coeffs[k]) >= deadzone`, or 0 if there is none.
+///
+/// This runs over every coefficient of every transform block tried, so it
+/// is written to be vectorized: lanes accumulate independent maxima over
+/// fixed-size chunks, and the comparison avoids a branch and `abs`.
+#[inline]
+fn last_significant_scan_index<T: Coefficient>(
+  iscan: &[u16], coeffs: &[T], deadzone: T,
+) -> u16 {
+  const LANES: usize = 8;
+  let neg_deadzone = -deadzone;
+  let n = iscan.len().min(coeffs.len());
+  let (iscan, coeffs) = (&iscan[..n], &coeffs[..n]);
+  let is_significant = |c: T| (c >= deadzone) | (c <= neg_deadzone);
+
+  let iscan_chunks = iscan.chunks_exact(LANES);
+  let coeff_chunks = coeffs.chunks_exact(LANES);
+  let mut tail_max = iscan_chunks
+    .remainder()
+    .iter()
+    .zip(coeff_chunks.remainder())
+    .fold(0, |m, (&i, &c)| if is_significant(c) { m.max(i) } else { m });
+
+  let mut lane_max = [0u16; LANES];
+  for (i, c) in iscan_chunks.zip(coeff_chunks) {
+    for k in 0..LANES {
+      let mask = u16::from(is_significant(c[k])).wrapping_neg();
+      lane_max[k] = lane_max[k].max(i[k] & mask);
+    }
+  }
+  for m in lane_max {
+    tail_max = tail_max.max(m);
+  }
+  tail_max
+}
+
 #[inline]
 const fn copysign(value: u32, signed: i32) -> i32 {
   if signed < 0 {
@@ -179,6 +216,50 @@ mod test {
       }
     }
   }
+  fn check_last_significant_scan_index<T: Coefficient>() {
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      state
+    };
+    for len in 0..=70 {
+      for deadzone in [1i16, 2, 9, 100] {
+        let coeffs: Vec<T> =
+          (0..len).map(|_| T::cast_from((next() % 41) as i16 - 20)).collect();
+        let mut iscan: Vec<u16> = (0..len as u16).collect();
+        for k in (1..iscan.len()).rev() {
+          iscan.swap(k, next() as usize % (k + 1));
+        }
+        let deadzone = T::cast_from(deadzone);
+        let expected = iscan
+          .iter()
+          .zip(&coeffs)
+          .map(|(&i, &c)| if c.abs() >= deadzone { i } else { 0 })
+          .max()
+          .unwrap_or(0);
+        assert_eq!(
+          expected,
+          last_significant_scan_index(&iscan, &coeffs, deadzone)
+        );
+        // Extra coefficients past the scan are ignored.
+        let mut longer = coeffs.clone();
+        longer.push(T::cast_from(1000));
+        assert_eq!(
+          expected,
+          last_significant_scan_index(&iscan, &longer, deadzone)
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn last_significant_scan_index_matches_reference() {
+    check_last_significant_scan_index::<i16>();
+    check_last_significant_scan_index::<i32>();
+  }
+
   #[test]
   fn gen_divu_table() {
     let b: Vec<(u32, u32, u32)> =
@@ -290,12 +371,7 @@ impl QuantizationContext {
         .align_power_of_two_and_shift(self.log_tx_scale),
     );
     let eob = {
-      let eob_minus_one = iscan
-        .iter()
-        .zip(coeffs)
-        .map(|(&i, &c)| if c.abs() >= deadzone { i } else { 0 })
-        .max()
-        .unwrap_or(0);
+      let eob_minus_one = last_significant_scan_index(iscan, coeffs, deadzone);
       // We skip the DC coefficient since it has its own quantizer index.
       if eob_minus_one > 0 {
         eob_minus_one + 1
