@@ -2379,3 +2379,56 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[test]
+fn primary_ref_frame_after_keyframe() {
+  use crate::partition::RefType::{ALTREF_FRAME, LAST3_FRAME};
+
+  let mut ctx = setup_encoder::<u8>(
+    64,
+    80,
+    10,
+    100,
+    8,
+    ChromaSampling::Cs420,
+    9,
+    9,
+    0,
+    false,
+    0,
+    true,
+    10,
+    None,
+  );
+
+  // TODO: when we support more pyramid depths, this test will need tweaks.
+  assert_eq!(ctx.inner.inter_cfg.pyramid_depth, 2);
+
+  // Two keyframe GOPs with two pyramid groups each
+  send_frames(&mut ctx, 18, 0);
+  ctx.flush();
+
+  // (order_hint, primary_ref_frame) of the coded inter frames
+  let data = get_frame_invariants(ctx)
+    .flatten()
+    .filter(|fi| {
+      fi.frame_type == FrameType::INTER && !fi.is_show_existing_frame()
+    })
+    .map(|fi| (fi.order_hint, fi.primary_ref_frame))
+    .collect::<Vec<_>>();
+
+  let previous = LAST3_FRAME.to_index() as u32;
+  let forward = ALTREF_FRAME.to_index() as u32;
+  let gop = [
+    (4, previous),
+    // No earlier frame in the same level
+    (2, forward),
+    (1, forward),
+    (3, previous),
+    (8, previous),
+    (6, previous),
+    (5, previous),
+    (7, previous),
+  ];
+  assert_eq!(data, [gop, gop].concat());
+}
