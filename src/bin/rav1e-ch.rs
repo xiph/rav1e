@@ -194,32 +194,17 @@ fn do_encode<T: Pixel, D: Decoder>(
     // Send pass data
     let send_pass_data = s.spawn(move |_| -> Result<(), CliError> {
       if let (Some(mut passfile), Some(mut send_rc)) = (pass2file, send_rc) {
-        let mut buflen = [0u8; 8];
-
-        passfile
-          .read_exact(&mut buflen)
-          .map_err(|e| e.context("Unable to read the two-pass data file."))?;
-
-        let mut data = vec![0u8; u64::from_be_bytes(buflen) as usize];
-
-        passfile
-          .read_exact(&mut data)
+        let mut data = read_pass_data(&mut passfile)
           .map_err(|e| e.context("Unable to read the two-pass data file."))?;
 
         while send_rc.send(RcData::Frame(data.into_boxed_slice())).is_ok() {
-          passfile.read_exact(&mut buflen).map_err(|e| {
+          data = read_pass_data(&mut passfile).map_err(|e| {
             e.context("Unable to read the two-pass data file.")
           })?;
 
-          if u64::from_be_bytes(buflen) == 0 {
+          if data.is_empty() {
             break;
           }
-
-          data = vec![0u8; u64::from_be_bytes(buflen) as usize];
-
-          passfile.read_exact(&mut data).map_err(|e| {
-            e.context("Unable to read the two-pass data file.")
-          })?;
         }
       }
 
@@ -469,13 +454,7 @@ fn run() -> Result<(), error::CliError> {
       let mut f = File::open(f).map_err(|e| {
         e.context("Unable to open file for reading two-pass data")
       })?;
-      let mut buflen = [0u8; 8];
-      f.read_exact(&mut buflen)
-        .map_err(|e| e.context("Summary data too short"))?;
-      let len = i64::from_be_bytes(buflen);
-      let mut buf = vec![0u8; len as usize];
-
-      f.read_exact(&mut buf)
+      let buf = read_pass_data(&mut f)
         .map_err(|e| e.context("Summary data too short"))?;
 
       rc = RateControlConfig::from_summary_slice(&buf)
