@@ -24,7 +24,7 @@ use crate::rate::{
 };
 use crate::stats::EncoderStats;
 use crate::tiling::Area;
-use crate::util::Pixel;
+use crate::util::{Pixel, PixelType};
 use arrayvec::ArrayVec;
 use av_scenechange::SceneChangeDetector;
 use std::cmp;
@@ -356,6 +356,22 @@ impl<T: Pixel> ContextInner<T> {
           plane.probe_padding(width, height),
           "Plane {p} was not padded before passing Frame to send_frame()."
         );
+      }
+      // The encoder's arithmetic assumes that samples fit the bit depth, so
+      //  clamp out-of-range ones. The frame is copied only if it holds such
+      //  samples and is shared.
+      if T::type_enum() == PixelType::U16 {
+        let max = T::cast_from((1u32 << self.config.bit_depth) - 1);
+        let out_of_range =
+          |plane: &Plane<T>| plane.data.iter().any(|&p| p > max);
+        if frame.planes[..planes].iter().any(out_of_range) {
+          let frame = Arc::make_mut(frame);
+          for plane in frame.planes[..planes].iter_mut() {
+            for p in plane.data.iter_mut() {
+              *p = (*p).min(max);
+            }
+          }
+        }
       }
     }
 

@@ -2379,3 +2379,62 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[interpolate_test(owned, false)]
+#[interpolate_test(shared, true)]
+fn out_of_range_samples_are_clamped(keep_ref: bool) {
+  // Scene detection is on, so the samples also reach the lookahead
+  let mut ctx = setup_encoder::<u16>(
+    64,
+    64,
+    10,
+    100,
+    10,
+    ChromaSampling::Cs420,
+    0,
+    240,
+    0,
+    false,
+    0,
+    false,
+    10,
+    None,
+  );
+
+  let limit = 4;
+  let mut sent = Vec::new();
+  for _ in 0..limit {
+    let mut input = ctx.new_frame();
+    fill_frame_const(&mut input, 0xFFFF);
+    input.planes[0].data[0] = 0;
+    let input = Arc::new(input);
+    if keep_ref {
+      sent.push(input.clone());
+    }
+    ctx.send_frame(input).unwrap();
+  }
+  ctx.flush();
+
+  let queued = ctx.inner.frame_q.values().flatten();
+  assert_eq!(queued.clone().count(), limit);
+  for frame in queued {
+    for plane in frame.planes.iter() {
+      assert!(plane.data.iter().all(|&p| p <= 1023));
+    }
+  }
+  // A frame still held by the caller is copied, not modified
+  for frame in sent {
+    assert_eq!(frame.planes[0].data[1], 0xFFFF);
+  }
+
+  let mut packets = 0;
+  loop {
+    match ctx.receive_packet() {
+      Ok(_) => packets += 1,
+      Err(EncoderStatus::LimitReached) => break,
+      Err(EncoderStatus::Encoded | EncoderStatus::NeedMoreData) => {}
+      Err(e) => panic!("Unexpected status {e:?}"),
+    }
+  }
+  assert_eq!(packets, limit);
+}
