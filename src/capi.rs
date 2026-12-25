@@ -38,6 +38,7 @@ use num_traits::cast::FromPrimitive;
 
 use scan_fmt::scan_fmt;
 
+use crate::api::config::{validate_sample_aspect_ratio, validate_time_base};
 use crate::api::SceneDetectionSpeed;
 use crate::prelude as rav1e;
 
@@ -525,21 +526,46 @@ pub unsafe extern fn rav1e_config_set_emit_data(
 /// Set the display aspect ratio of the stream
 ///
 /// Needed for anamorphic video.
+///
+/// The numerator and the denominator must not be 0.
+///
+/// Returns a negative value on error or 0. An invalid value is still stored,
+/// so `rav1e_context_new()` fails unless a valid one is set afterwards.
+///
+/// `rav1e_context_new()` can also fail for a valid ratio, if the frame size
+/// scaled by it is not between 1 and 65535 pixels.
 #[no_mangle]
 pub unsafe extern fn rav1e_config_set_sample_aspect_ratio(
   cfg: *mut Config, sample_aspect_ratio: Rational,
-) {
-  (*cfg).cfg.enc.sample_aspect_ratio = sample_aspect_ratio
+) -> c_int {
+  (*cfg).cfg.enc.sample_aspect_ratio = sample_aspect_ratio;
+
+  if validate_sample_aspect_ratio(sample_aspect_ratio).is_ok() {
+    0
+  } else {
+    -1
+  }
 }
 
 /// Set the time base of the stream
 ///
 /// Needed for rate control.
+///
+/// The numerator and the denominator must be between 1 and `UINT32_MAX`.
+///
+/// Returns a negative value on error or 0. An invalid value is still stored,
+/// so `rav1e_context_new()` fails unless a valid one is set afterwards.
 #[no_mangle]
 pub unsafe extern fn rav1e_config_set_time_base(
   cfg: *mut Config, time_base: Rational,
-) {
-  (*cfg).cfg.enc.time_base = time_base
+) -> c_int {
+  (*cfg).cfg.enc.time_base = time_base;
+
+  if validate_time_base(time_base).is_ok() {
+    0
+  } else {
+    -1
+  }
 }
 
 /// Set pixel format of the stream.
@@ -1524,6 +1550,49 @@ mod test {
       let lo = CString::new("8.3").unwrap();
       assert_eq!(rav1e_config_parse(rac, l.as_ptr(), lo.as_ptr()), -1);
       rav1e_config_unref(rac);
+    }
+  }
+
+  #[test]
+  fn set_invalid_rationals() {
+    type Setter = unsafe extern fn(*mut Config, Rational) -> c_int;
+
+    const U32_MAX: u64 = u32::MAX as u64;
+
+    unsafe fn check(
+      set: Setter, valid: &[(u64, u64)], invalid: &[(u64, u64)],
+    ) {
+      unsafe fn context_is_null(rac: *const Config) -> bool {
+        let rax = rav1e_context_new(rac);
+        let is_null = rax.is_null();
+        rav1e_context_unref(rax);
+        is_null
+      }
+
+      let rac = rav1e_config_default();
+      for &(num, den) in invalid {
+        assert!(set(rac, Rational::new(num, den)) < 0, "{num}/{den}");
+        assert!(context_is_null(rac), "{num}/{den}");
+      }
+      // A valid value replaces the invalid one.
+      for &(num, den) in valid {
+        assert_eq!(set(rac, Rational::new(num, den)), 0, "{num}/{den}");
+        assert!(!context_is_null(rac), "{num}/{den}");
+      }
+      rav1e_config_unref(rac);
+    }
+
+    unsafe {
+      check(
+        rav1e_config_set_sample_aspect_ratio,
+        &[(1, 1), (16, 11), (10, 11)],
+        &[(0, 1), (1, 0), (0, 0)],
+      );
+      check(
+        rav1e_config_set_time_base,
+        &[(1, 30), (1001, 30000), (U32_MAX, 1)],
+        &[(0, 1), (1, 0), (0, 0), (U32_MAX + 1, 1), (1, U32_MAX + 1)],
+      );
     }
   }
 }
