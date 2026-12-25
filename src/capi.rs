@@ -1128,25 +1128,23 @@ pub unsafe extern fn rav1e_twopass_in(
 /// the destructor will be called on `rav1e_context_unref` if the frame is
 /// still pending in the encoder.
 ///
+/// The frame must have been created by `rav1e_frame_new()` from a context with
+/// the same dimensions, chroma sampling and pixel size, otherwise it is not
+/// queued and `RA_ENCODER_STATUS_FAILURE` is returned.
+///
 /// Returns:
 /// - `0` on success,
 /// - `> 0` if the input queue is full
-/// - `< 0` on unrecoverable failure
+/// - `< 0` on failure
 #[no_mangle]
 pub unsafe extern fn rav1e_send_frame(
   ctx: *mut Context, frame: *mut Frame,
 ) -> EncoderStatus {
   if !frame.is_null() {
-    let rav1e::EncoderConfig { width, height, chroma_sampling, .. } =
-      (*ctx).ctx.config();
-    let planes = if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+    let config = (*ctx).ctx.config();
     match (*frame).fi {
-      FrameInternal::U8(ref mut f) => {
-        rav1e_frame_pad_internal(f, planes, width, height)
-      }
-      FrameInternal::U16(ref mut f) => {
-        rav1e_frame_pad_internal(f, planes, width, height)
-      }
+      FrameInternal::U8(ref mut f) => rav1e_frame_pad_internal(f, &config),
+      FrameInternal::U16(ref mut f) => rav1e_frame_pad_internal(f, &config),
     }
   }
 
@@ -1269,11 +1267,19 @@ fn rav1e_frame_fill_plane_internal<T: rav1e::Pixel>(
 }
 
 fn rav1e_frame_pad_internal<T: rav1e::Pixel>(
-  f: &mut Arc<rav1e::Frame<T>>, planes: usize, width: usize, height: usize,
+  f: &mut Arc<rav1e::Frame<T>>, config: &rav1e::EncoderConfig,
 ) {
+  // Padding a frame of the wrong size could panic. Leave it untouched, so that
+  // sending it reports the error.
+  if !config.matches_frame(f) {
+    return;
+  }
+
+  let planes =
+    if config.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   if let Some(ref mut input) = Arc::get_mut(f) {
     for plane in input.planes[..planes].iter_mut() {
-      plane.pad(width, height);
+      plane.pad(config.width, config.height);
     }
   }
 }
@@ -1357,6 +1363,55 @@ mod test {
   use super::*;
 
   use std::ffi::CString;
+
+  #[test]
+  fn send_mismatched_frame() {
+    unsafe fn context(size: c_int, chroma_sampling: &str) -> *mut Context {
+      let rac = rav1e_config_default();
+      for (key, value) in [("width", size), ("height", size), ("speed", 10)] {
+        let key = CString::new(key).unwrap();
+        assert_eq!(rav1e_config_parse_int(rac, key.as_ptr(), value), 0);
+      }
+      let sampling = match chroma_sampling {
+        "444" => ChromaSampling::Cs444,
+        _ => ChromaSampling::Cs420,
+      };
+      assert_eq!(
+        rav1e_config_set_pixel_format(
+          rac,
+          8,
+          sampling,
+          ChromaSamplePosition::Unknown,
+          PixelRange::Limited,
+        ),
+        0
+      );
+      let rax = rav1e_context_new(rac);
+      assert!(!rax.is_null());
+      rav1e_config_unref(rac);
+      rax
+    }
+
+    unsafe {
+      for (size, sampling) in [(128, "420"), (32, "420"), (64, "444")] {
+        let rax = context(64, "420");
+        let other = context(size, sampling);
+
+        let bad = rav1e_frame_new(other);
+        assert!(rav1e_send_frame(rax, bad) == EncoderStatus::Failure);
+        assert!(rav1e_last_status(rax) == EncoderStatus::Failure);
+
+        // The context remains usable.
+        let good = rav1e_frame_new(rax);
+        assert!(rav1e_send_frame(rax, good) == EncoderStatus::Success);
+
+        rav1e_frame_unref(bad);
+        rav1e_frame_unref(good);
+        rav1e_context_unref(other);
+        rav1e_context_unref(rax);
+      }
+    }
+  }
 
   #[test]
   fn forward_opaque() {

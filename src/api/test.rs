@@ -2379,3 +2379,106 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+fn frame_validation_encoder(
+  w: usize, h: usize, chroma_sampling: ChromaSampling,
+) -> Context<u8> {
+  setup_encoder::<u8>(
+    w,
+    h,
+    10,
+    100,
+    8,
+    chroma_sampling,
+    15,
+    15,
+    0,
+    true,
+    0,
+    true,
+    1,
+    None,
+  )
+}
+
+fn count_packets(ctx: &mut Context<u8>) -> usize {
+  let mut packets = 0;
+  loop {
+    match ctx.receive_packet() {
+      Ok(_) => packets += 1,
+      Err(EncoderStatus::Encoded) => {}
+      Err(EncoderStatus::LimitReached) => return packets,
+      Err(e) => panic!("unexpected encoder status: {e:?}"),
+    }
+  }
+}
+
+#[test]
+fn send_frame_rejects_mismatched_frames() {
+  use ChromaSampling::*;
+
+  let cases = [
+    // Wrong dimensions, one direction at a time
+    ((128, 128, Cs420), (64, 128, Cs420)),
+    ((128, 128, Cs420), (128, 64, Cs420)),
+    ((64, 64, Cs420), (128, 64, Cs420)),
+    ((64, 64, Cs420), (64, 128, Cs420)),
+    ((64, 64, Cs400), (128, 128, Cs400)),
+    // Off by one 8x8 block
+    ((70, 50, Cs420), (73, 50, Cs420)),
+    ((70, 50, Cs420), (70, 48, Cs420)),
+    // Wrong chroma sampling
+    ((128, 128, Cs444), (128, 128, Cs420)),
+    ((128, 128, Cs420), (128, 128, Cs444)),
+    ((128, 128, Cs420), (128, 128, Cs422)),
+    ((128, 128, Cs420), (128, 128, Cs400)),
+  ];
+
+  for ((w, h, cs), (frame_w, frame_h, frame_cs)) in cases {
+    let mut ctx = frame_validation_encoder(w, h, cs);
+    let frame =
+      frame_validation_encoder(frame_w, frame_h, frame_cs).new_frame();
+
+    assert_eq!(
+      ctx.send_frame(frame),
+      Err(EncoderStatus::Failure),
+      "{frame_w}x{frame_h} {frame_cs:?} into {w}x{h} {cs:?}"
+    );
+
+    // The rejected frame must not affect the frames that follow it.
+    ctx.send_frame(ctx.new_frame()).unwrap();
+    ctx.flush();
+    assert_eq!(count_packets(&mut ctx), 1);
+  }
+}
+
+#[test]
+fn send_frame_accepts_compatible_frames() {
+  use ChromaSampling::*;
+
+  // Frames from `new_frame()`, including odd dimensions
+  for cs in [Cs400, Cs420, Cs422, Cs444] {
+    for (w, h) in [(64, 64), (70, 50), (65, 33), (17, 16)] {
+      let mut ctx = frame_validation_encoder(w, h, cs);
+      ctx.send_frame(ctx.new_frame()).unwrap();
+      ctx.flush();
+      assert_eq!(count_packets(&mut ctx), 1, "{w}x{h} {cs:?}");
+    }
+  }
+
+  // Planes that are not aligned to 8 pixels
+  let mut ctx = frame_validation_encoder(70, 50, Cs420);
+  let mut frame = ctx.new_frame();
+  frame.planes[0] = Plane::new(70, 50, 0, 0, 88, 88);
+  frame.planes[1] = Plane::new(35, 25, 1, 1, 44, 44);
+  frame.planes[2] = Plane::new(35, 25, 1, 1, 44, 44);
+  ctx.send_frame(frame).unwrap();
+  ctx.flush();
+  assert_eq!(count_packets(&mut ctx), 1);
+
+  // The chroma planes are ignored for monochrome
+  let mut ctx = frame_validation_encoder(64, 64, Cs400);
+  ctx.send_frame(frame_validation_encoder(64, 64, Cs420).new_frame()).unwrap();
+  ctx.flush();
+  assert_eq!(count_packets(&mut ctx), 1);
+}
