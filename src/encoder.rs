@@ -1037,9 +1037,18 @@ impl<T: Pixel> FrameInvariants<T> {
       if fi.idx_in_group_output == 0 { LAST2_FRAME } else { ALTREF_FRAME };
     let ref_in_previous_group = LAST3_FRAME;
 
+    // The first frame of each level above 0 after a keyframe has no previous
+    // frame in the same level: its slot still holds the keyframe.
+    let first_in_level = fi.pyramid_level > 0
+      && fi.order_hint == inter_cfg.group_input_len as u32 >> fi.pyramid_level;
+
     // reuse probability estimates from previous frames only in top level frames
     fi.primary_ref_frame = if fi.error_resilient || (fi.pyramid_level > 2) {
       PRIMARY_REF_NONE
+    } else if first_in_level {
+      // Use the forward reference in a lower level instead. It is an inter
+      // frame, so its probabilities fit better than those of the keyframe.
+      second_ref_frame.to_index() as u32
     } else {
       (ref_in_previous_group.to_index()) as u32
     };
