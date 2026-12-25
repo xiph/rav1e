@@ -49,6 +49,7 @@ pub struct CDFContext {
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
+  pub switchable_interp_cdf: [[u16; 3]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
 
   pub coeff_base_cdf:
@@ -147,6 +148,7 @@ impl CDFContext {
       deblock_delta_cdf: default_delta_lf_cdf,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
       lrf_switchable_cdf: default_switchable_restore_cdf,
+      switchable_interp_cdf: default_switchable_interp_cdf,
       lrf_sgrproj_cdf: default_sgrproj_restore_cdf,
       lrf_wiener_cdf: default_wiener_restore_cdf,
 
@@ -242,6 +244,7 @@ impl CDFContext {
     reset_1d!(self.deblock_delta_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
     reset_1d!(self.lrf_switchable_cdf);
+    reset_2d!(self.switchable_interp_cdf);
     reset_1d!(self.lrf_sgrproj_cdf);
     reset_1d!(self.lrf_wiener_cdf);
 
@@ -413,6 +416,10 @@ impl CDFContext {
     let lrf_switchable_cdf_start = self.lrf_switchable_cdf.as_ptr() as usize;
     let lrf_switchable_cdf_end =
       lrf_switchable_cdf_start + size_of_val(&self.lrf_switchable_cdf);
+    let switchable_interp_cdf_start =
+      self.switchable_interp_cdf.first().unwrap().as_ptr() as usize;
+    let switchable_interp_cdf_end =
+      switchable_interp_cdf_start + size_of_val(&self.switchable_interp_cdf);
     let lrf_sgrproj_cdf_start = self.lrf_sgrproj_cdf.as_ptr() as usize;
     let lrf_sgrproj_cdf_end =
       lrf_sgrproj_cdf_start + size_of_val(&self.lrf_sgrproj_cdf);
@@ -527,6 +534,11 @@ impl CDFContext {
         spatial_segmentation_cdfs_end,
       ),
       ("lrf_switchable_cdf", lrf_switchable_cdf_start, lrf_switchable_cdf_end),
+      (
+        "switchable_interp_cdf",
+        switchable_interp_cdf_start,
+        switchable_interp_cdf_end,
+      ),
       ("lrf_sgrproj_cdf", lrf_sgrproj_cdf_start, lrf_sgrproj_cdf_end),
       ("lrf_wiener_cdf", lrf_wiener_cdf_start, lrf_wiener_cdf_end),
       ("txb_skip_cdf", txb_skip_cdf_start, txb_skip_cdf_end),

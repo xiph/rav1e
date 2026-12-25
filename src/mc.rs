@@ -241,7 +241,10 @@ pub(crate) mod rust {
     let filter_idx = if mode == FilterMode::BILINEAR || length > 4 {
       mode as usize
     } else {
-      (mode as usize).min(1) + 4
+      // Blocks of 4 or fewer pixels use the 4-tap filters: smooth uses
+      // the smooth 4-tap filter, while regular and sharp both use the
+      // regular 4-tap filter (AV1 spec, section 7.11.3.4).
+      4 + (mode as usize & 1)
     };
     SUBPEL_FILTERS[filter_idx][frac as usize]
   }
@@ -474,6 +477,44 @@ pub(crate) mod rust {
           )
           .clamp(0, max_sample_val),
         );
+      }
+    }
+  }
+
+  #[cfg(test)]
+  mod test {
+    use super::*;
+
+    #[test]
+    fn small_block_filters() {
+      for frac in 1..16 {
+        // Regular and sharp share the regular 4-tap filter, smooth uses the
+        // smooth 4-tap filter.
+        assert_eq!(
+          get_filter(FilterMode::REGULAR, frac, 4),
+          SUBPEL_FILTERS[4][frac as usize]
+        );
+        assert_eq!(
+          get_filter(FilterMode::SHARP, frac, 4),
+          SUBPEL_FILTERS[4][frac as usize]
+        );
+        assert_eq!(
+          get_filter(FilterMode::SMOOTH, frac, 2),
+          SUBPEL_FILTERS[5][frac as usize]
+        );
+        assert_eq!(
+          get_filter(FilterMode::BILINEAR, frac, 4),
+          SUBPEL_FILTERS[3][frac as usize]
+        );
+        // Larger blocks use the 8-tap filters.
+        for mode in
+          [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP]
+        {
+          assert_eq!(
+            get_filter(mode, frac, 8),
+            SUBPEL_FILTERS[mode as usize][frac as usize]
+          );
+        }
       }
     }
   }

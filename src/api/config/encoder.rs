@@ -337,6 +337,10 @@ impl fmt::Display for EncoderConfig {
         "use_satd_subpel",
         self.speed_settings.motion.use_satd_subpel.to_string(),
       ),
+      (
+        "interp_filter_search",
+        self.speed_settings.motion.interp_filter_search.to_string(),
+      ),
     ];
     write!(
       f,
