@@ -1256,16 +1256,45 @@ pub unsafe extern fn rav1e_container_sequence_header(
   }))
 }
 
+/// Checks the arguments shared by `rav1e_frame_fill_plane()` and
+/// `rav1e_frame_extract_plane()`, so that bad input returns an error instead
+/// of panicking, which would abort the calling process.
+fn plane_args_valid<T: rav1e::Pixel>(
+  f: &rav1e::Frame<T>, plane: c_int, data: *const u8, stride: ptrdiff_t,
+  bytewidth: c_int,
+) -> bool {
+  let bytewidth_ok = match bytewidth {
+    1 => true,
+    // 16-bit samples need a high bit depth frame
+    2 => mem::size_of::<T>() == 2,
+    _ => false,
+  };
+  usize::try_from(plane).is_ok_and(|p| p < f.planes.len())
+    && !data.is_null()
+    && stride > 0
+    && bytewidth_ok
+}
+
 fn rav1e_frame_fill_plane_internal<T: rav1e::Pixel>(
-  f: &mut Arc<rav1e::Frame<T>>, plane: c_int, data_slice: &[u8],
-  stride: ptrdiff_t, bytewidth: c_int,
-) {
-  let input = Arc::get_mut(f).unwrap();
+  f: &mut Arc<rav1e::Frame<T>>, plane: c_int, data: *const u8,
+  data_len: size_t, stride: ptrdiff_t, bytewidth: c_int,
+) -> c_int {
+  if !plane_args_valid(f, plane, data, stride, bytewidth) {
+    return -1;
+  }
+  // The frame can't be changed once it's shared with an encoder context
+  let Some(input) = Arc::get_mut(f) else {
+    return -1;
+  };
+  // SAFETY: the caller guarantees that `data` points to `data_len` bytes,
+  // and it was checked to be non-null above.
+  let data_slice = unsafe { slice::from_raw_parts(data, data_len) };
   input.planes[plane as usize].copy_from_raw_u8(
     data_slice,
     stride as usize,
     bytewidth as usize,
   );
+  0
 }
 
 fn rav1e_frame_pad_internal<T: rav1e::Pixel>(
@@ -1279,14 +1308,21 @@ fn rav1e_frame_pad_internal<T: rav1e::Pixel>(
 }
 
 fn rav1e_frame_extract_plane_internal<T: rav1e::Pixel>(
-  f: &Arc<rav1e::Frame<T>>, plane: c_int, data_slice: &mut [u8],
+  f: &Arc<rav1e::Frame<T>>, plane: c_int, data: *mut u8, data_len: size_t,
   stride: ptrdiff_t, bytewidth: c_int,
-) {
+) -> c_int {
+  if !plane_args_valid(f, plane, data, stride, bytewidth) {
+    return -1;
+  }
+  // SAFETY: the caller guarantees that `data` points to `data_len` bytes,
+  // and it was checked to be non-null above.
+  let data_slice = unsafe { slice::from_raw_parts_mut(data, data_len) };
   f.planes[plane as usize].copy_to_raw_u8(
     data_slice,
     stride as usize,
     bytewidth as usize,
   );
+  0
 }
 
 /// Fill a frame plane
@@ -1302,20 +1338,23 @@ fn rav1e_frame_extract_plane_internal<T: rav1e::Pixel>(
 /// `data_len`: Length of the buffer
 /// `stride`: Plane line in bytes, including padding
 /// `bytewidth`: Number of bytes per component, either 1 or 2
+///
+/// Returns 0 on success, or a negative value if `plane` is out of range,
+/// `data` is null, `stride` isn't positive, `bytewidth` isn't 1 or 2 (or is 2
+/// for an 8-bit frame), or the frame was already sent to the encoder with
+/// `rav1e_send_frame()`.
 #[no_mangle]
 pub unsafe extern fn rav1e_frame_fill_plane(
   frame: *mut Frame, plane: c_int, data: *const u8, data_len: size_t,
   stride: ptrdiff_t, bytewidth: c_int,
-) {
-  let data_slice = slice::from_raw_parts(data, data_len as usize);
-
+) -> c_int {
   match (*frame).fi {
-    FrameInternal::U8(ref mut f) => {
-      rav1e_frame_fill_plane_internal(f, plane, data_slice, stride, bytewidth)
-    }
-    FrameInternal::U16(ref mut f) => {
-      rav1e_frame_fill_plane_internal(f, plane, data_slice, stride, bytewidth)
-    }
+    FrameInternal::U8(ref mut f) => rav1e_frame_fill_plane_internal(
+      f, plane, data, data_len, stride, bytewidth,
+    ),
+    FrameInternal::U16(ref mut f) => rav1e_frame_fill_plane_internal(
+      f, plane, data, data_len, stride, bytewidth,
+    ),
   }
 }
 
@@ -1335,19 +1374,21 @@ pub unsafe extern fn rav1e_frame_fill_plane(
 /// `data_len`: Length of the buffer
 /// `stride`: Plane line in bytes, including padding
 /// `bytewidth`: Number of bytes per component, either 1 or 2
+///
+/// Returns 0 on success, or a negative value if `plane` is out of range,
+/// `data` is null, `stride` isn't positive, or `bytewidth` isn't 1 or 2 (or
+/// is 2 for an 8-bit frame).
 #[no_mangle]
 pub unsafe extern fn rav1e_frame_extract_plane(
   frame: *const Frame, plane: c_int, data: *mut u8, data_len: size_t,
   stride: ptrdiff_t, bytewidth: c_int,
-) {
-  let data_slice = slice::from_raw_parts_mut(data, data_len as usize);
-
+) -> c_int {
   match (*frame).fi {
     FrameInternal::U8(ref f) => rav1e_frame_extract_plane_internal(
-      f, plane, data_slice, stride, bytewidth,
+      f, plane, data, data_len, stride, bytewidth,
     ),
     FrameInternal::U16(ref f) => rav1e_frame_extract_plane_internal(
-      f, plane, data_slice, stride, bytewidth,
+      f, plane, data, data_len, stride, bytewidth,
     ),
   }
 }
@@ -1523,6 +1564,97 @@ mod test {
       let l = CString::new("level").unwrap();
       let lo = CString::new("8.3").unwrap();
       assert_eq!(rav1e_config_parse(rac, l.as_ptr(), lo.as_ptr()), -1);
+      rav1e_config_unref(rac);
+    }
+  }
+
+  #[test]
+  fn fill_and_extract_plane_reject_bad_arguments() {
+    unsafe {
+      let rac = rav1e_config_default();
+      let w = CString::new("width").unwrap();
+      rav1e_config_parse_int(rac, w.as_ptr(), 64);
+      let h = CString::new("height").unwrap();
+      rav1e_config_parse_int(rac, h.as_ptr(), 64);
+      let rax = rav1e_context_new(rac);
+      let f = rav1e_frame_new(rax);
+
+      let pixels = [42u8; 64 * 64];
+      let fill = |plane, data: *const u8, stride, bytewidth| {
+        rav1e_frame_fill_plane(f, plane, data, pixels.len(), stride, bytewidth)
+      };
+      let p = pixels.as_ptr();
+      assert_eq!(fill(3, p, 64, 1), -1);
+      assert_eq!(fill(-1, p, 64, 1), -1);
+      assert_eq!(fill(0, std::ptr::null(), 64, 1), -1);
+      assert_eq!(fill(0, p, 0, 1), -1);
+      assert_eq!(fill(0, p, -64, 1), -1);
+      assert_eq!(fill(0, p, 64, 0), -1);
+      assert_eq!(fill(0, p, 64, 3), -1);
+      // 16-bit samples don't fit in an 8-bit frame
+      assert_eq!(fill(0, p, 64, 2), -1);
+      assert_eq!(fill(0, p, 64, 1), 0);
+
+      let mut out = vec![0u8; 64 * 64];
+      let len = out.len();
+      let o = out.as_mut_ptr();
+      assert_eq!(rav1e_frame_extract_plane(f, 3, o, len, 64, 1), -1);
+      assert_eq!(rav1e_frame_extract_plane(f, 0, o, len, 0, 1), -1);
+      assert_eq!(rav1e_frame_extract_plane(f, 0, o, len, 64, 2), -1);
+      assert_eq!(
+        rav1e_frame_extract_plane(f, 0, std::ptr::null_mut(), len, 64, 1),
+        -1
+      );
+      assert_eq!(rav1e_frame_extract_plane(f, 0, o, len, 64, 1), 0);
+      assert_eq!(out, pixels);
+
+      // Once sent, the frame is shared with the context and can't be changed
+      rav1e_send_frame(rax, f);
+      assert_eq!(fill(0, p, 64, 1), -1);
+      assert_eq!(rav1e_frame_extract_plane(f, 0, o, len, 64, 1), 0);
+
+      rav1e_frame_unref(f);
+      rav1e_context_unref(rax);
+      rav1e_config_unref(rac);
+    }
+  }
+
+  #[test]
+  fn fill_and_extract_plane_16_bit() {
+    unsafe {
+      let rac = rav1e_config_default();
+      let w = CString::new("width").unwrap();
+      rav1e_config_parse_int(rac, w.as_ptr(), 64);
+      let h = CString::new("height").unwrap();
+      rav1e_config_parse_int(rac, h.as_ptr(), 64);
+      assert_eq!(
+        rav1e_config_set_pixel_format(
+          rac,
+          10,
+          ChromaSampling::Cs420,
+          ChromaSamplePosition::Unknown,
+          PixelRange::Limited,
+        ),
+        0
+      );
+      let rax = rav1e_context_new(rac);
+      let f = rav1e_frame_new(rax);
+
+      let pixels: Vec<u8> =
+        (0..64 * 64).flat_map(|i: u16| (i % 1024).to_le_bytes()).collect();
+      assert_eq!(
+        rav1e_frame_fill_plane(f, 0, pixels.as_ptr(), pixels.len(), 128, 2),
+        0
+      );
+      let mut out = vec![0u8; pixels.len()];
+      assert_eq!(
+        rav1e_frame_extract_plane(f, 0, out.as_mut_ptr(), out.len(), 128, 2),
+        0
+      );
+      assert_eq!(out, pixels);
+
+      rav1e_frame_unref(f);
+      rav1e_context_unref(rax);
       rav1e_config_unref(rac);
     }
   }
