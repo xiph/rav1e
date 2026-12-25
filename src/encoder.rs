@@ -33,7 +33,8 @@ use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
+  luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode,
 };
 use crate::quantize::*;
 use crate::rate::{
@@ -299,7 +300,7 @@ impl Sequence {
       force_integer_mv: 2,
       still_picture: config.still_picture,
       reduced_still_picture_hdr: config.still_picture,
-      enable_filter_intra: false,
+      enable_filter_intra: config.speed_settings.prediction.filter_intra,
       enable_intra_edge_filter: true,
       enable_interintra_compound: false,
       enable_masked_compound: false,
@@ -1570,13 +1571,19 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
         .min(tx_size.height());
 
+    // Filter intra blocks select the transform type CDF with the intra
+    // direction of their filter intra mode instead of DC_PRED
+    let tx_type_mode = match pred_intra_param {
+      IntraParam::FilterIntra(filter_mode) => filter_mode.intra_dir(),
+      _ => mode,
+    };
     cw.write_coeffs_lv_map(
       w,
       p,
       tx_bo,
       qcoeffs,
       eob,
-      mode,
+      tx_type_mode,
       tx_size,
       tx_type,
       plane_bsize,
@@ -1934,6 +1941,17 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
   cw.bc.cdef_coded
 }
 
+/// Whether `use_filter_intra` is coded for an intra block with this luma
+/// mode and size. rav1e never uses palette mode, which would also rule it out.
+pub fn filter_intra_allowed<T: Pixel>(
+  fi: &FrameInvariants<T>, luma_mode: PredictionMode, bsize: BlockSize,
+) -> bool {
+  fi.sequence.enable_filter_intra
+    && luma_mode == PredictionMode::DC_PRED
+    && bsize.width() <= 32
+    && bsize.height() <= 32
+}
+
 /// # Panics
 ///
 /// - If chroma and luma do not match for inter modes
@@ -1943,11 +1961,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
-  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
-  rdo_type: RDOType, need_recon_pixel: bool,
-  enc_stats: Option<&mut EncoderStats>,
+  filter_intra: Option<FilterIntraMode>, ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2], bsize: BlockSize, tile_bo: TileBlockOffset,
+  skip: bool, cfl: CFLParams, tx_size: TxSize, tx_type: TxType,
+  mode_context: usize, mv_stack: &[CandidateMV], rdo_type: RDOType,
+  need_recon_pixel: bool, enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
@@ -2124,12 +2142,13 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       );
     }
 
-    if fi.sequence.enable_filter_intra
-      && luma_mode == PredictionMode::DC_PRED
-      && bsize.width() <= 32
-      && bsize.height() <= 32
-    {
-      cw.write_use_filter_intra(w, false, bsize); // turn off FILTER_INTRA
+    if filter_intra_allowed(fi, luma_mode, bsize) {
+      cw.write_use_filter_intra(w, filter_intra.is_some(), bsize);
+      if let Some(mode) = filter_intra {
+        cw.write_filter_intra_mode(w, mode);
+      }
+    } else {
+      debug_assert!(filter_intra.is_none());
     }
   }
 
@@ -2229,6 +2248,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       luma_mode,
       chroma_mode,
       angle_delta,
+      filter_intra,
       tile_bo,
       bsize,
       tx_size,
@@ -2249,9 +2269,9 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
-  rdo_type: RDOType, need_recon_pixel: bool,
+  filter_intra: Option<FilterIntraMode>, tile_bo: TileBlockOffset,
+  bsize: BlockSize, tx_size: TxSize, tx_type: TxType, skip: bool,
+  cfl: CFLParams, luma_only: bool, rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
@@ -2261,6 +2281,11 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   if !skip {
     assert_ne!(qidx, 0);
   }
+
+  let luma_intra_param = match filter_intra {
+    Some(mode) => IntraParam::FilterIntra(mode),
+    None => IntraParam::AngleDelta(angle_delta.y),
+  };
 
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let mut ac = Aligned::<[MaybeUninit<i16>; 32 * 32]>::uninit_array();
@@ -2306,7 +2331,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         skip,
         qidx,
         &[],
-        IntraParam::AngleDelta(angle_delta.y),
+        luma_intra_param,
         rdo_type,
         need_recon_pixel,
       );
@@ -2596,7 +2621,16 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
     skip = true;
     rdo_tx_size_type(
-      fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      mode_luma,
+      mode_decision.filter_intra,
+      ref_frames,
+      mvs,
+      skip,
     )
   } else {
     (mode_decision.tx_size, mode_decision.tx_type)
@@ -2619,6 +2653,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     mode_luma,
     mode_chroma,
     mode_decision.angle_delta,
+    mode_decision.filter_intra,
     ref_frames,
     mvs,
     bsize,
@@ -3022,7 +3057,16 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       // because, with top-down partition RDO, the neighboring contexts
       // of current partition can change, i.e. neighboring partitions can split down more.
       let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        mode_luma,
+        part_decision.filter_intra,
+        ref_frames,
+        mvs,
+        skip,
       );
 
       let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
@@ -3137,6 +3181,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         mode_luma,
         mode_chroma,
         part_decision.angle_delta,
+        part_decision.filter_intra,
         ref_frames,
         mvs,
         bsize,
