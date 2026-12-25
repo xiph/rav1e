@@ -739,10 +739,36 @@ pub enum MetricsEnabled {
   All,
 }
 
+/// Copies the visible area of each plane into a new frame without padding.
+///
+/// `av-metrics` compares the whole plane buffers, padding included, but
+/// normalizes by the visible area only. The padding of a source frame and of
+/// its reconstruction differ, so it has to be dropped first, or the metrics
+/// come out far too low.
+fn without_padding<T: Pixel>(frame: &Frame<T>) -> Frame<T> {
+  Frame {
+    planes: std::array::from_fn(|p| {
+      let src = &frame.planes[p];
+      let PlaneConfig { width, height, xdec, ydec, .. } = src.cfg;
+      let mut dst = Plane::new(width, height, xdec, ydec, 0, 0);
+      for (dst_row, src_row) in dst.rows_iter_mut().zip(src.rows_iter()) {
+        dst_row[..width].copy_from_slice(&src_row[..width]);
+      }
+      dst
+    }),
+  }
+}
+
 pub fn calculate_frame_metrics<T: Pixel>(
   frame1: &Frame<T>, frame2: &Frame<T>, bit_depth: usize, cs: ChromaSampling,
   metrics: MetricsEnabled,
 ) -> QualityMetrics {
+  if metrics == MetricsEnabled::None {
+    return QualityMetrics::default();
+  }
+  let frame1 = &without_padding(frame1);
+  let frame2 = &without_padding(frame2);
+
   match metrics {
     MetricsEnabled::None => QualityMetrics::default(),
     MetricsEnabled::Psnr => QualityMetrics {
