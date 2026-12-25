@@ -24,6 +24,8 @@ pub struct CDFContext {
   pub comp_bwd_ref_cdf: [[[u16; 2]; BWD_REFS - 1]; REF_CONTEXTS],
   pub comp_mode_cdf: [[u16; 2]; COMP_INTER_CONTEXTS],
   pub comp_ref_cdf: [[[u16; 2]; FWD_REFS - 1]; REF_CONTEXTS],
+  pub uni_comp_ref_cdf:
+    [[[u16; 2]; UNIDIR_COMP_REFS - 1]; UNI_COMP_REF_CONTEXTS],
   pub comp_ref_type_cdf: [[u16; 2]; COMP_REF_TYPE_CONTEXTS],
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub drl_cdfs: [[u16; 2]; DRL_MODE_CONTEXTS],
@@ -138,6 +140,7 @@ impl CDFContext {
       comp_mode_cdf: default_comp_mode_cdf,
       comp_ref_type_cdf: default_comp_ref_type_cdf,
       comp_ref_cdf: default_comp_ref_cdf,
+      uni_comp_ref_cdf: default_uni_comp_ref_cdf,
       comp_bwd_ref_cdf: default_comp_bwdref_cdf,
       single_ref_cdfs: default_single_ref_cdf,
       drl_cdfs: default_drl_cdf,
@@ -234,6 +237,7 @@ impl CDFContext {
     reset_2d!(self.comp_mode_cdf);
     reset_2d!(self.comp_ref_type_cdf);
     reset_3d!(self.comp_ref_cdf);
+    reset_3d!(self.uni_comp_ref_cdf);
     reset_3d!(self.comp_bwd_ref_cdf);
     reset_3d!(self.single_ref_cdfs);
     reset_2d!(self.drl_cdfs);
@@ -383,6 +387,10 @@ impl CDFContext {
       self.comp_ref_cdf.first().unwrap().as_ptr() as usize;
     let comp_ref_cdf_end =
       comp_ref_cdf_start + size_of_val(&self.comp_ref_cdf);
+    let uni_comp_ref_cdf_start =
+      self.uni_comp_ref_cdf.first().unwrap().as_ptr() as usize;
+    let uni_comp_ref_cdf_end =
+      uni_comp_ref_cdf_start + size_of_val(&self.uni_comp_ref_cdf);
     let comp_bwd_ref_cdf_start =
       self.comp_bwd_ref_cdf.first().unwrap().as_ptr() as usize;
     let comp_bwd_ref_cdf_end =
@@ -510,6 +518,7 @@ impl CDFContext {
       ("comp_mode_cdf", comp_mode_cdf_start, comp_mode_cdf_end),
       ("comp_ref_type_cdf", comp_ref_type_cdf_start, comp_ref_type_cdf_end),
       ("comp_ref_cdf", comp_ref_cdf_start, comp_ref_cdf_end),
+      ("uni_comp_ref_cdf", uni_comp_ref_cdf_start, uni_comp_ref_cdf_end),
       ("comp_bwd_ref_cdf", comp_bwd_ref_cdf_start, comp_bwd_ref_cdf_end),
       ("single_ref_cdfs", single_ref_cdfs_start, single_ref_cdfs_end),
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
