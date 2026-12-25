@@ -73,6 +73,11 @@ impl<T: Pixel> Context<T> {
   /// or the encoder internal limit is hit (`std::i32::MAX` frames) the
   /// [`EncoderStatus::EnoughData`] error is returned.
   ///
+  /// If the dimensions or the chroma sampling of the frame do not match the
+  /// encoder configuration the [`EncoderStatus::Failure`] error is returned.
+  /// The frame is not queued and the encoder can still be used. Frames created
+  /// with [`new_frame`] always match.
+  ///
   /// # Examples
   ///
   /// ```
@@ -103,7 +108,9 @@ impl<T: Pixel> Context<T> {
   /// ```
   ///
   /// [`flush`]: #method.flush
+  /// [`new_frame`]: #method.new_frame
   /// [`EncoderStatus::EnoughData`]: enum.EncoderStatus.html#variant.EnoughData
+  /// [`EncoderStatus::Failure`]: enum.EncoderStatus.html#variant.Failure
   #[inline]
   pub fn send_frame<F>(&mut self, frame: F) -> Result<(), EncoderStatus>
   where
@@ -121,6 +128,8 @@ impl<T: Pixel> Context<T> {
       || (self.inner.config.still_picture && self.inner.frame_count > 0)
     {
       return Err(EncoderStatus::EnoughData);
+    } else if frame.as_deref().is_some_and(|f| !self.config.matches_frame(f)) {
+      return Err(EncoderStatus::Failure);
     // The rate control can process at most i32::MAX frames
     } else if self.inner.frame_count == i32::MAX as u64 - 1 {
       self.inner.limit = Some(self.inner.frame_count);

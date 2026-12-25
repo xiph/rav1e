@@ -13,7 +13,9 @@ use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
 use crate::encoder::Tune;
+use crate::frame::Frame;
 use crate::serialize::{Deserialize, Serialize};
+use crate::util::{Fixed, Pixel};
 
 use std::fmt;
 
@@ -186,6 +188,34 @@ impl EncoderConfig {
     } else {
       max_interval
     };
+  }
+
+  /// Checks that the planes of `frame` have the dimensions and the chroma
+  /// subsampling that this configuration requires.
+  ///
+  /// A plane has to cover the visible area. It may be larger, up to the size
+  /// obtained by aligning the luma dimensions to 8 pixels, which is what
+  /// `Context::new_frame()` allocates. The chroma planes are not used for
+  /// monochrome, so they are ignored in that case.
+  pub(crate) fn matches_frame<T: Pixel>(&self, frame: &Frame<T>) -> bool {
+    let (planes, (xdec, ydec)) = match self.chroma_sampling.get_decimation() {
+      Some(decimation) => (3, decimation),
+      None => (1, (0, 0)),
+    };
+
+    frame.planes[..planes].iter().enumerate().all(|(p, plane)| {
+      let (xdec, ydec) = if p == 0 { (0, 0) } else { (xdec, ydec) };
+      let fits = |size: usize, visible: usize, dec: usize| {
+        let min = (visible + dec) >> dec;
+        let max = visible.align_power_of_two(3) >> dec;
+        (min..=max).contains(&size)
+      };
+
+      plane.cfg.xdec == xdec
+        && plane.cfg.ydec == ydec
+        && fits(plane.cfg.width, self.width, xdec)
+        && fits(plane.cfg.height, self.height, ydec)
+    })
   }
 
   /// Returns the video frame rate computed from [`time_base`].
