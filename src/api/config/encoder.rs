@@ -80,6 +80,10 @@ pub struct EncoderConfig {
   /// Flag to enable low latency mode.
   ///
   /// In this mode the frame reordering is disabled.
+  ///
+  /// The delay is lowest when scene detection is off as well: a packet is then
+  /// output once `rdo_lookahead_frames` more frames have been sent. Scene
+  /// detection needs 3 additional frames.
   pub low_latency: bool,
   /// The base quantizer to use.
   pub quantizer: usize,

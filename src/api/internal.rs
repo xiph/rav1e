@@ -422,8 +422,16 @@ impl<T: Pixel> ContextInner<T> {
   /// in order for frame queue lookahead to be full.
   fn needs_more_frame_q_lookahead(&self, input_frameno: u64) -> bool {
     let lookahead_end = self.frame_q.keys().last().cloned().unwrap_or(0);
-    let frames_needed =
-      input_frameno + self.inter_cfg.keyframe_lookahead_distance() + 1;
+    let scene_detection = self.config.speed_settings.scene_detection_mode
+      != super::SceneDetectionSpeed::None;
+    let lookahead_distance = if self.inter_cfg.reorder || scene_detection {
+      self.inter_cfg.keyframe_lookahead_distance() + 1
+    } else {
+      // Without reordering and scene detection, the frame type only depends on
+      // the keyframe interval and on the forced keyframes.
+      0
+    };
+    let frames_needed = input_frameno + lookahead_distance;
     lookahead_end < frames_needed && self.needs_more_frames(lookahead_end)
   }
 
