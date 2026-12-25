@@ -14,7 +14,7 @@ use crate::util::Pixel;
 
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
-use std::ptr;
+use std::ptr::NonNull;
 use std::slice;
 
 /// Tiled view of `RestorationUnits`
@@ -48,9 +48,8 @@ pub struct TileRestorationUnitsMut<'a> {
 // common impl for TileRestorationUnits and TileRestorationUnitsMut
 macro_rules! tile_restoration_units_common {
   // $name: TileRestorationUnits or TileRestorationUnitsMut
-  // $null: null or null_mut
   // $opt_mut: nothing or mut
-  ($name:ident, $null:ident $(,$opt_mut:tt)?) => {
+  ($name:ident $(,$opt_mut:tt)?) => {
     impl<'a> $name<'a> {
 
       #[inline(always)]
@@ -61,12 +60,18 @@ macro_rules! tile_restoration_units_common {
         cols: usize,
         rows: usize,
       ) -> Self {
+        // on edges, a tile may contain no restoration units
+        let is_empty = cols == 0 || rows == 0;
+        assert!(
+          is_empty
+            || (x + cols <= frame_units.cols && y + rows <= frame_units.rows)
+        );
         Self {
-          data: if x < frame_units.cols && y < frame_units.rows {
-            & $($opt_mut)? frame_units[y][x]
+          data: if is_empty {
+            // never offset nor dereferenced
+            NonNull::dangling().as_ptr()
           } else {
-            // on edges, a tile may contain no restoration units
-            ptr::$null()
+            & $($opt_mut)? frame_units[y][x]
           },
           x,
           y,
@@ -107,7 +112,12 @@ macro_rules! tile_restoration_units_common {
       #[inline(always)]
       fn index(&self, index: usize) -> &Self::Output {
         assert!(index < self.rows);
-        // SAFETY: The above assert ensures we do not access OOB data.
+        if self.cols == 0 {
+          return &[];
+        }
+        // SAFETY: The region is not empty, so `new()` checked that it is within
+        // the frame units, and the above assert ensures that the row is within
+        // the region.
         unsafe {
           let ptr = self.data.add(index * self.stride);
           slice::from_raw_parts(ptr, self.cols)
@@ -117,8 +127,8 @@ macro_rules! tile_restoration_units_common {
   }
 }
 
-tile_restoration_units_common!(TileRestorationUnits, null);
-tile_restoration_units_common!(TileRestorationUnitsMut, null_mut, mut);
+tile_restoration_units_common!(TileRestorationUnits);
+tile_restoration_units_common!(TileRestorationUnitsMut, mut);
 
 impl TileRestorationUnitsMut<'_> {
   #[inline(always)]
@@ -139,7 +149,12 @@ impl IndexMut<usize> for TileRestorationUnitsMut<'_> {
   #[inline(always)]
   fn index_mut(&mut self, index: usize) -> &mut Self::Output {
     assert!(index < self.rows);
-    // SAFETY: The above assert ensures we do not access OOB data.
+    if self.cols == 0 {
+      return &mut [];
+    }
+    // SAFETY: The region is not empty, so `new()` checked that it is within the
+    // frame units, and the above assert ensures that the row is within the
+    // region.
     unsafe {
       let ptr = self.data.add(index * self.stride);
       slice::from_raw_parts_mut(ptr, self.cols)
@@ -422,5 +437,35 @@ impl TileRestorationStateMut<'_> {
         self.planes[2].as_const(),
       ],
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn empty_restoration_units() {
+    let mut frame_units = FrameRestorationUnits::new(2, 3);
+
+    // A tile past the last column has rows, but no units in them.
+    let units = TileRestorationUnits::new(&frame_units, 2, 0, 0, 3);
+    for y in 0..3 {
+      assert!(units[y].is_empty());
+    }
+
+    let mut units = TileRestorationUnitsMut::new(&mut frame_units, 2, 0, 0, 3);
+    for y in 0..3 {
+      assert!(units[y].is_empty());
+      assert!(units[y].iter_mut().next().is_none());
+      assert!(units.as_const()[y].is_empty());
+    }
+  }
+
+  #[test]
+  #[should_panic]
+  fn restoration_units_outside_frame() {
+    let frame_units = FrameRestorationUnits::new(2, 3);
+    let _ = TileRestorationUnits::new(&frame_units, 1, 0, 2, 3);
   }
 }
