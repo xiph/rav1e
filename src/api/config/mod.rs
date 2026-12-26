@@ -20,7 +20,9 @@ pub use encoder::*;
 
 pub use av1_grain::*;
 
+use crate::encoder::Sequence;
 use crate::levels::*;
+use crate::tiling::MAX_TILE_RATE;
 
 mod rate;
 pub use rate::Error as RateControlError;
@@ -209,6 +211,39 @@ fn check_tile_log2(n: usize) -> bool {
   let tile_log2 = tile_log2.unwrap();
 
   ((1 << tile_log2) - n) == 0 || n == 0
+}
+
+/// Check the limits of a defined level that depend on the frame rate.
+///
+/// This assumes a constant frame rate and one frame header per displayed
+/// frame, as hidden frames are shown later with `show_existing_frame`.
+/// `MaxDecodeRate` is then met whenever `MaxDisplayRate` is.
+///
+/// <https://aomediacodec.github.io/av1-spec/#levels>
+fn exceeds_level_rates(config: &EncoderConfig, level_idx: usize) -> bool {
+  // `time_base` is the duration of a frame, so the frame rate is den / num
+  let exceeds = |per_frame: usize, max_per_second: usize| {
+    per_frame as u128 * config.time_base.den as u128
+      > max_per_second as u128 * config.time_base.num as u128
+  };
+
+  if exceeds(
+    config.width * config.height,
+    AV1_LEVEL_MAX_DISPLAY_RATE[level_idx],
+  ) || exceeds(1, AV1_LEVEL_MAX_HEADER_RATE[level_idx])
+  {
+    return true;
+  }
+
+  // The first tile is the largest one
+  let tiling = Sequence::new(config).tiling;
+  let tile_width =
+    (tiling.tile_width_sb << tiling.sb_size_log2).min(tiling.frame_width);
+  let tile_height =
+    (tiling.tile_height_sb << tiling.sb_size_log2).min(tiling.frame_height);
+
+  exceeds(tiling.tile_count(), AV1_LEVEL_MAX_TILES[level_idx] * 120)
+    || exceeds(tile_width * tile_height, MAX_TILE_RATE)
 }
 
 impl Config {
@@ -422,9 +457,9 @@ impl Config {
         if config.height > AV1_LEVEL_MAX_V_SIZE[level_idx as usize] {
           return Err(LevelConstraintsExceeded);
         }
-        if ((config.width * config.height) as u64 * config.time_base.num)
-          .div_ceil(config.time_base.den)
-          > AV1_LEVEL_MAX_DISPLAY_RATE[level_idx as usize] as u64
+        // A still picture has no frame rate to limit
+        if !config.still_picture
+          && exceeds_level_rates(config, level_idx as usize)
         {
           return Err(LevelConstraintsExceeded);
         }
@@ -451,7 +486,7 @@ impl Config {
   pub fn tiling_info(&self) -> Result<TilingInfo, InvalidConfig> {
     self.validate()?;
 
-    let seq = crate::encoder::Sequence::new(&self.enc);
+    let seq = Sequence::new(&self.enc);
 
     Ok(seq.tiling)
   }

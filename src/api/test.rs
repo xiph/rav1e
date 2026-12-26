@@ -2379,3 +2379,142 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+fn validate_level(
+  level_idx: Option<u8>, (width, height): (usize, usize),
+  (fps_num, fps_den): (u64, u64), tile_rows: usize, still_picture: bool,
+) -> Result<(), InvalidConfig> {
+  let enc = EncoderConfig {
+    width,
+    height,
+    level_idx,
+    time_base: Rational::new(fps_den, fps_num),
+    tile_rows,
+    still_picture,
+    ..Default::default()
+  };
+  Config::new().with_encoder_config(enc).validate()
+}
+
+const LEVEL_EXCEEDED: Result<(), InvalidConfig> =
+  Err(InvalidConfig::LevelConstraintsExceeded);
+
+#[test]
+fn level_accepts_normal_frame_rates() {
+  // The examples from Annex A, and fractional frame rates
+  for (level_idx, size, fps) in [
+    (0, (426, 240), (30, 1)),
+    (1, (640, 360), (30, 1)),
+    (4, (854, 480), (30, 1)),
+    (5, (1280, 720), (30, 1)),
+    (8, (1920, 1080), (30, 1)),
+    (8, (1920, 1080), (30000, 1001)),
+    (9, (1920, 1080), (60, 1)),
+    (12, (3840, 2160), (30, 1)),
+    (13, (3840, 2160), (60, 1)),
+    (14, (3840, 2160), (120, 1)),
+    (15, (3840, 2160), (120, 1)),
+    (16, (7680, 4320), (30, 1)),
+    (17, (7680, 4320), (60000, 1001)),
+    (17, (7680, 4320), (60, 1)),
+    (18, (7680, 4320), (120, 1)),
+    (19, (7680, 4320), (120, 1)),
+  ] {
+    let res = validate_level(Some(level_idx), size, fps, 0, false);
+    assert_eq!(res, Ok(()), "level {level_idx} {size:?} {fps:?}");
+  }
+}
+
+#[test]
+fn level_rejects_high_display_rate() {
+  // Exactly MaxDisplayRate for level 4.0, then just above it
+  let size = (2048, 1152);
+  assert_eq!(validate_level(Some(8), size, (30, 1), 0, false), Ok(()));
+  assert_eq!(
+    validate_level(Some(8), size, (30001, 1000), 0, false),
+    LEVEL_EXCEEDED
+  );
+
+  // The largest values must not overflow
+  for level_idx in [0, 19] {
+    for fps in [(3_000_000, 1), (u32::MAX as u64, 1)] {
+      for size in [(16, 16), (2048, 72)] {
+        assert_eq!(
+          validate_level(Some(level_idx), size, fps, 0, false),
+          LEVEL_EXCEEDED
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn level_rejects_high_header_rate() {
+  // Small enough to meet every other limit
+  for (level_idx, max) in [(0, 150), (5, 150), (8, 300), (19, 300)] {
+    let size = (16, 16);
+    assert_eq!(
+      validate_level(Some(level_idx), size, (max, 1), 0, false),
+      Ok(())
+    );
+    assert_eq!(
+      validate_level(Some(level_idx), size, (max + 1, 1), 0, false),
+      LEVEL_EXCEEDED
+    );
+  }
+}
+
+#[test]
+fn level_rejects_high_tile_rate() {
+  // 8 tiles at up to 120 fps for level 2.0
+  let size = (64, 512);
+  assert_eq!(validate_level(Some(0), size, (120, 1), 8, false), Ok(()));
+  assert_eq!(
+    validate_level(Some(0), size, (121, 1), 8, false),
+    LEVEL_EXCEEDED
+  );
+}
+
+#[test]
+fn level_rejects_insufficient_tile_parallelism() {
+  // Two rows of tiles are 768 luma samples high due to the superblock size:
+  // 2560 * 768 * 300 is above the limit, while four rows are below it.
+  let size = (2560, 1440);
+  assert_eq!(
+    validate_level(Some(19), size, (300, 1), 2, false),
+    LEVEL_EXCEEDED
+  );
+  assert_eq!(validate_level(Some(19), size, (300, 1), 4, false), Ok(()));
+}
+
+#[test]
+fn unconstrained_level_accepts_any_frame_rate() {
+  for level_idx in [None, Some(31)] {
+    for fps in [(30, 1), (3_000_000, 1), (u32::MAX as u64, 1)] {
+      for size in [(16, 16), (1920, 1080), (7680, 4320)] {
+        assert_eq!(validate_level(level_idx, size, fps, 0, false), Ok(()));
+      }
+    }
+  }
+
+  // Creating the context must not panic either
+  let enc = EncoderConfig {
+    width: 16,
+    height: 16,
+    time_base: Rational::new(1, 3_000_000),
+    ..Default::default()
+  };
+  let config = Config::new().with_encoder_config(enc).with_threads(1);
+  assert!(config.new_context::<u8>().is_ok());
+}
+
+#[test]
+fn level_ignores_still_picture_frame_rate() {
+  let (size, fps) = ((1920, 1080), (3_000_000, 1));
+  assert_eq!(validate_level(Some(8), size, fps, 0, true), Ok(()));
+  // The picture size is still limited
+  assert_eq!(
+    validate_level(Some(8), (3840, 2160), fps, 0, true),
+    LEVEL_EXCEEDED
+  );
+}

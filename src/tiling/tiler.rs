@@ -22,7 +22,8 @@ pub const MAX_TILE_WIDTH: usize = 4096;
 pub const MAX_TILE_AREA: usize = 4096 * 2304;
 pub const MAX_TILE_COLS: usize = 64;
 pub const MAX_TILE_ROWS: usize = 64;
-pub const MAX_TILE_RATE: f64 = 4096f64 * 2176f64 * 60f64 * 1.1;
+/// 4096x2176 at 60 fps, plus 10%
+pub const MAX_TILE_RATE: usize = 4096 * 2176 * 66;
 
 /// Tiling information
 ///
@@ -86,7 +87,7 @@ impl TilingInfo {
     // Unlike the other restrictions, this one does not change
     // the header coding of the tile rows/cols.
     let min_tiles_ratelimit_log2 = min_tiles_log2.max(
-      ((frame_width * frame_height) as f64 * frame_rate / MAX_TILE_RATE)
+      ((frame_width * frame_height) as f64 * frame_rate / MAX_TILE_RATE as f64)
         .ceil()
         .log2()
         .ceil() as usize,
