@@ -281,6 +281,49 @@ fn get_frame_invariants<T: Pixel>(
   ctx.inner.frame_data.into_values().map(|v| v.map(|v| v.fi))
 }
 
+#[test]
+fn low_latency_outputs_packets_before_flush() {
+  let mut ctx = setup_encoder::<u8>(
+    64,
+    64,
+    10,
+    100,
+    8,
+    ChromaSampling::Cs420,
+    0,
+    100,
+    0,
+    true,
+    0,
+    true,
+    1,
+    None,
+  );
+  // Allow for lookahead without fixing the exact number of buffered frames.
+  let mut output = Vec::new();
+  for _ in 0..8 {
+    ctx.send_frame(ctx.new_frame()).unwrap();
+    loop {
+      match ctx.receive_packet() {
+        Ok(packet) => output.push(packet.input_frameno),
+        Err(EncoderStatus::NeedMoreData) => break,
+        Err(status) => panic!("unexpected status before flush: {status:?}"),
+      }
+    }
+  }
+  assert!(!output.is_empty());
+
+  ctx.flush();
+  loop {
+    match ctx.receive_packet() {
+      Ok(packet) => output.push(packet.input_frameno),
+      Err(EncoderStatus::LimitReached) => break,
+      Err(status) => panic!("unexpected status after flush: {status:?}"),
+    }
+  }
+  assert_eq!(output, [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
 #[interpolate_test(0, 0)]
 #[interpolate_test(1, 1)]
 fn output_frameno_low_latency_minus(missing: u64) {
