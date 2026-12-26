@@ -343,6 +343,9 @@ impl PredictionMode {
     buffer: &mut InterCompoundBuffers,
   ) {
     assert!(!self.is_intra());
+    // Many tiles never use two references. Allocate the aligned pair on
+    // the first compound prediction and reuse it for the rest of the tile.
+    buffer.ensure_allocated();
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
     let mode = fi.default_filter;
@@ -432,7 +435,13 @@ impl InterCompoundBuffers {
   // Size of one of the two buffers used.
   const BUFFER_SIZE: usize = 1 << (2 * MAX_SB_SIZE_LOG2);
 
-  /// Get the buffer for eith
+  fn ensure_allocated(&mut self) {
+    if self.data.is_empty() {
+      self.data = avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice();
+    }
+  }
+
+  /// Get the buffer for either reference.
   #[inline]
   fn get_buffer_mut(&mut self, i: usize) -> &mut [i16] {
     match i {
@@ -454,7 +463,7 @@ impl InterCompoundBuffers {
 
 impl Default for InterCompoundBuffers {
   fn default() -> Self {
-    Self { data: avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice() }
+    Self { data: avec![0; 0].into_boxed_slice() }
   }
 }
 

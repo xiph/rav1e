@@ -172,10 +172,20 @@ impl TilingInfo {
   pub fn tile_iter_mut<'a, T: Pixel>(
     &self, fs: &'a mut FrameState<T>, fb: &'a mut FrameBlocks,
   ) -> TileContextIterMut<'a, T> {
+    TileContextIterMut {
+      states: self.tile_state_iter_mut(fs),
+      fb,
+      defer_scratch: false,
+    }
+  }
+
+  /// Motion estimation needs tile state but does not read or write blocks.
+  pub(crate) fn tile_state_iter_mut<'a, T: Pixel>(
+    &self, fs: &'a mut FrameState<T>,
+  ) -> TileStateIterMut<'a, T> {
     let afs = fs as *mut _;
-    let afb = fb as *mut _;
     let frame_me_stats = fs.frame_me_stats.write().expect("poisoned lock");
-    TileContextIterMut { ti: *self, fs: afs, fb: afb, next: 0, frame_me_stats }
+    TileStateIterMut { ti: *self, fs: afs, next: 0, frame_me_stats }
   }
 }
 
@@ -187,69 +197,91 @@ pub struct TileContextMut<'a, T: Pixel> {
 
 /// Iterator over tiled views
 pub struct TileContextIterMut<'a, T: Pixel> {
-  ti: TilingInfo,
-  fs: *mut FrameState<T>,
+  states: TileStateIterMut<'a, T>,
   fb: *mut FrameBlocks,
-  frame_me_stats: WriteGuardMEStats<'a>,
-  next: usize,
+  defer_scratch: bool,
+}
+
+impl<T: Pixel> TileContextIterMut<'_, T> {
+  // The encoder allocates scratch in each tile job. Other callers receive
+  // a fully initialized context as soon as they advance the iterator.
+  pub(crate) fn defer_scratch(mut self) -> Self {
+    self.defer_scratch = true;
+    self
+  }
 }
 
 impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
   type Item = TileContextMut<'a, T>;
 
   fn next(&mut self) -> Option<Self::Item> {
+    let mut ts = self.states.next()?;
+    if !self.defer_scratch {
+      ts.prepare_for_encoding(true);
+    }
+    let ti = &self.states.ti;
+    let shift = ti.sb_size_log2 - MI_SIZE_LOG2;
+    let x = ts.sbo.0.x << shift;
+    let y = ts.sbo.0.y << shift;
+    // SAFETY: Tile states are yielded once, with non-overlapping bounds.
+    let fb = unsafe { &mut *self.fb };
+    let cols = (ti.tile_width_sb << shift).min(fb.cols - x);
+    let rows = (ti.tile_height_sb << shift).min(fb.rows - y);
+    let tb = TileBlocksMut::new(fb, x, y, cols, rows);
+    Some(TileContextMut { ts, tb })
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    self.states.size_hint()
+  }
+}
+
+pub(crate) struct TileStateIterMut<'a, T: Pixel> {
+  ti: TilingInfo,
+  fs: *mut FrameState<T>,
+  frame_me_stats: WriteGuardMEStats<'a>,
+  next: usize,
+}
+
+impl<'a, T: Pixel> Iterator for TileStateIterMut<'a, T> {
+  type Item = TileStateMut<'a, T>;
+
+  fn next(&mut self) -> Option<Self::Item> {
     if self.next < self.ti.rows * self.ti.cols {
       let tile_col = self.next % self.ti.cols;
       let tile_row = self.next / self.ti.cols;
-      let ctx = TileContextMut {
-        ts: {
-          // SAFETY: Multiple tiles mutably access this struct.
-          // The dimensions must be configured correctly to ensure
-          // the tiles do not overlap.
-          let fs = unsafe { &mut *self.fs };
-          // SAFETY: ditto
-          let frame_me_stats = unsafe {
-            let len = self.frame_me_stats.len();
-            let ptr = self.frame_me_stats.as_mut_ptr();
-            std::slice::from_raw_parts_mut(ptr, len)
-          };
-          let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
-            x: tile_col * self.ti.tile_width_sb,
-            y: tile_row * self.ti.tile_height_sb,
-          });
-          let x = sbo.0.x << self.ti.sb_size_log2;
-          let y = sbo.0.y << self.ti.sb_size_log2;
-          let tile_width = self.ti.tile_width_sb << self.ti.sb_size_log2;
-          let tile_height = self.ti.tile_height_sb << self.ti.sb_size_log2;
-          let width = tile_width.min(self.ti.frame_width - x);
-          let height = tile_height.min(self.ti.frame_height - y);
-          TileStateMut::new(
-            fs,
-            sbo,
-            self.ti.sb_size_log2,
-            width,
-            height,
-            frame_me_stats,
-          )
-        },
-        tb: {
-          // SAFETY: Multiple tiles mutably access this struct.
-          // The dimensions must be configured correctly to ensure
-          // the tiles do not overlap.
-          let fb = unsafe { &mut *self.fb };
-          let tile_width_mi =
-            self.ti.tile_width_sb << (self.ti.sb_size_log2 - MI_SIZE_LOG2);
-          let tile_height_mi =
-            self.ti.tile_height_sb << (self.ti.sb_size_log2 - MI_SIZE_LOG2);
-          let x = tile_col * tile_width_mi;
-          let y = tile_row * tile_height_mi;
-          let cols = tile_width_mi.min(fb.cols - x);
-          let rows = tile_height_mi.min(fb.rows - y);
-          TileBlocksMut::new(fb, x, y, cols, rows)
-        },
+      let ts = {
+        // SAFETY: Multiple tiles mutably access this struct.
+        // The dimensions must be configured correctly to ensure
+        // the tiles do not overlap.
+        let fs = unsafe { &mut *self.fs };
+        // SAFETY: ditto
+        let frame_me_stats = unsafe {
+          let len = self.frame_me_stats.len();
+          let ptr = self.frame_me_stats.as_mut_ptr();
+          std::slice::from_raw_parts_mut(ptr, len)
+        };
+        let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
+          x: tile_col * self.ti.tile_width_sb,
+          y: tile_row * self.ti.tile_height_sb,
+        });
+        let x = sbo.0.x << self.ti.sb_size_log2;
+        let y = sbo.0.y << self.ti.sb_size_log2;
+        let tile_width = self.ti.tile_width_sb << self.ti.sb_size_log2;
+        let tile_height = self.ti.tile_height_sb << self.ti.sb_size_log2;
+        let width = tile_width.min(self.ti.frame_width - x);
+        let height = tile_height.min(self.ti.frame_height - y);
+        TileStateMut::new_view(
+          fs,
+          sbo,
+          self.ti.sb_size_log2,
+          width,
+          height,
+          frame_me_stats,
+        )
       };
       self.next += 1;
-      Some(ctx)
+      Some(ts)
     } else {
       None
     }
@@ -260,6 +292,9 @@ impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
     (remaining, Some(remaining))
   }
 }
+
+impl<T: Pixel> ExactSizeIterator for TileStateIterMut<'_, T> {}
+impl<T: Pixel> FusedIterator for TileStateIterMut<'_, T> {}
 
 impl<T: Pixel> ExactSizeIterator for TileContextIterMut<'_, T> {}
 impl<T: Pixel> FusedIterator for TileContextIterMut<'_, T> {}
@@ -729,8 +764,102 @@ pub mod test {
   }
 
   #[test]
+  fn tiled_frame_blocks_cover_partial_rows() {
+    let mut blocks = FrameBlocks::for_tiles(257, 131, 4);
+    assert_eq!(blocks.cols, 257);
+    assert_eq!(blocks.rows, 131);
+    let default = Block::default();
+    for y in 0..blocks.rows {
+      for b in &blocks[y] {
+        assert_eq!(b.mode, default.mode);
+        assert_eq!(b.txsize, default.txsize);
+        assert_eq!(b.ref_frames, default.ref_frames);
+        assert!(!b.skip);
+      }
+    }
+    blocks[130][256].skip = true;
+    assert!(!blocks[129][256].skip);
+  }
+
+  #[test]
+  fn tile_block_updates_stop_at_both_edges() {
+    use crate::partition::BlockSize;
+
+    let mut blocks = FrameBlocks::new(13, 11);
+    // Offset the view so an update that crosses either tile boundary
+    // would change a neighboring tile, even on the last row.
+    let mut tile = TileBlocksMut::new(&mut blocks, 2, 3, 7, 6);
+    let bo = TileBlockOffset(BlockOffset { x: 5, y: 3 });
+    tile.for_each(bo, BlockSize::BLOCK_16X16, |b| {
+      b.cdef_index += 1;
+      b.skip = true;
+    });
+    for y in 0..blocks.rows {
+      for x in 0..blocks.cols {
+        let inside = (7..9).contains(&x) && (6..9).contains(&y);
+        assert_eq!(blocks[y][x].cdef_index, u8::from(inside));
+        assert_eq!(blocks[y][x].skip, inside);
+      }
+    }
+  }
+
+  #[test]
+  fn tile_scratch_can_be_deferred_until_encoding() {
+    let (fi, mut fs, mut blocks, frame_rate) = setup(160, 144);
+    let ti = TilingInfo::from_target_tiles(
+      fi.sb_size_log2(),
+      fi.width,
+      fi.height,
+      frame_rate,
+      2,
+      2,
+      false,
+    );
+    for ctx in ti.tile_iter_mut(&mut fs, &mut blocks) {
+      let ts = ctx.ts;
+      assert_eq!(ts.integral_buffer.integral_image.len(), SOLVE_IMAGE_SIZE);
+      assert_eq!(ts.coded_block_info[ts.mi_height - 1].len(), ts.mi_width);
+    }
+    let iter = ti.tile_iter_mut(&mut fs, &mut blocks).defer_scratch();
+    assert_eq!(iter.len(), ti.tile_count());
+    for ctx in iter {
+      let mut ts = ctx.ts;
+      assert!(ts.integral_buffer.integral_image.is_empty());
+      ts.prepare_for_encoding(false);
+      assert!(ts.integral_buffer.integral_image.is_empty());
+      assert_eq!(ts.coded_block_info[ts.mi_height - 1].len(), ts.mi_width);
+    }
+  }
+
+  #[test]
+  fn test_tile_coding_storage() {
+    let (fi, mut fs, _, frame_rate) = setup(160, 144);
+    let ti = TilingInfo::from_target_tiles(
+      fi.sb_size_log2(),
+      fi.width,
+      fi.height,
+      frame_rate,
+      2,
+      2,
+      false,
+    );
+    let mut count = 0;
+    for mut ts in ti.tile_state_iter_mut(&mut fs) {
+      assert!(ts.integral_buffer.integral_image.is_empty());
+      let restoration = count % 2 == 0;
+      ts.prepare_for_encoding(restoration);
+      let size = if restoration { SOLVE_IMAGE_SIZE } else { 0 };
+      assert_eq!(ts.integral_buffer.integral_image.len(), size);
+      assert_eq!(ts.integral_buffer.sq_integral_image.len(), size);
+      assert_eq!(ts.coded_block_info[ts.mi_height - 1].len(), ts.mi_width);
+      count += 1;
+    }
+    assert_eq!(count, 9);
+  }
+
+  #[test]
   fn test_tile_motion_vectors_write() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(160, 144);
+    let (fi, mut fs, _, frame_rate) = setup(160, 144);
 
     {
       // 4x4 tiles requested, will actually get 3x3 tiles
@@ -743,8 +872,9 @@ pub mod test {
         2,
         false,
       );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-      let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
+      let iter = ti.tile_state_iter_mut(&mut fs);
+      assert_eq!(iter.len(), 9);
+      let mut tile_states = iter.collect::<Vec<_>>();
 
       {
         // block (8, 5) of the top-left tile (of the first ref frame)
