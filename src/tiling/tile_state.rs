@@ -129,6 +129,17 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
     sb_size_log2: usize, width: usize, height: usize,
     frame_me_stats: &'a mut [FrameMEStats],
   ) -> Self {
+    let mut state =
+      Self::new_view(fs, sbo, sb_size_log2, width, height, frame_me_stats);
+    state.prepare_for_encoding(true);
+    state
+  }
+
+  pub(super) fn new_view(
+    fs: &'a mut FrameState<T>, sbo: PlaneSuperBlockOffset,
+    sb_size_log2: usize, width: usize, height: usize,
+    frame_me_stats: &'a mut [FrameMEStats],
+  ) -> Self {
     debug_assert!(
       width % MI_SIZE == 0,
       "Tile width must be a multiple of MI_SIZE"
@@ -185,12 +196,18 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
           )
         })
         .collect(),
-      coded_block_info: MiTileState::new(
-        width >> MI_SIZE_LOG2,
-        height >> MI_SIZE_LOG2,
-      ),
-      integral_buffer: IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE),
+      coded_block_info: MiTileState::new(0, 0),
+      integral_buffer: IntegralImageBuffer::zeroed(0),
       inter_compound_buffers: InterCompoundBuffers::default(),
+    }
+  }
+
+  // Motion lookahead never uses intra-edge context or restoration scratch.
+  // Allocate them on the worker that will encode this tile.
+  pub(crate) fn prepare_for_encoding(&mut self, restoration: bool) {
+    self.coded_block_info = MiTileState::new(self.mi_width, self.mi_height);
+    if restoration {
+      self.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
     }
   }
 
