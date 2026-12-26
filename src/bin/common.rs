@@ -155,7 +155,7 @@ pub struct CliOptions {
   )]
   pub switch_frame_interval: u64,
   /// "Number of frames over which rate control should distribute the reservoir
-  /// [default: min(240, 1.5x keyint)]
+  /// [default: min(360, 1.5x keyint)]
   /// A minimum value of 12 is enforced.
   #[clap(long, value_parser = clap::value_parser!(i32).range(12..), help_heading = "ENCODE SETTINGS")]
   pub reservoir_frame_delay: Option<i32>,
