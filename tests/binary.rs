@@ -166,4 +166,28 @@ mod binary {
       .assert()
       .success();
   }
+
+  #[test]
+  fn progress_estimate_without_limit() {
+    let input = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/small_input.y4m");
+    let encode = |args: &[&str]| {
+      let mut cmd = get_rav1e_command(false);
+      cmd.args(["-s", "10", "--threads", "1", "-o", "-"]).args(args);
+      if args.contains(&"-") {
+        cmd.write_stdin(get_y4m_input());
+      }
+      cmd.assert().success()
+    };
+    let file = encode(&[input, "--skip", "2"]);
+    let pipe = encode(&["-", "--skip", "2"]);
+    let limited = encode(&[input, "--limit", "2"]);
+    let stderr = |output: &assert_cmd::assert::Assert| {
+      String::from_utf8_lossy(&output.get_output().stderr).into_owned()
+    };
+    assert!(stderr(&file).contains("encoded 1/~3 frames"));
+    assert!(stderr(&file).contains("est:"));
+    assert!(!stderr(&pipe).contains("est:"));
+    assert!(stderr(&limited).contains("encoded 1/2 frames"));
+    assert_eq!(file.get_output().stdout, pipe.get_output().stdout);
+  }
 }

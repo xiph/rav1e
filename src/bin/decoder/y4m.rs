@@ -14,6 +14,25 @@ use crate::color::ChromaSampling::Cs400;
 use crate::decoder::{DecodeError, Decoder, FrameBuilder, VideoDetails};
 use rav1e::prelude::*;
 
+// Y4M frames can have optional tags. Assume the usual untagged header
+// for progress reporting only, never to limit the number of frames read.
+pub fn estimate_frames<R: Read>(
+  decoder: &y4m::Decoder<R>, input_bytes: Option<u64>, skip: usize,
+) -> Option<usize> {
+  let header = b"YUV4MPEG2 \n".len() + decoder.get_raw_params().len();
+  let bytes = input_bytes?.checked_sub(header as u64)?;
+  let (w, h) = (decoder.get_width(), decoder.get_height());
+  let (sampling, _) = map_y4m_color_space(decoder.get_colorspace());
+  let (cw, ch) = sampling.get_chroma_dimensions(w, h);
+  let chroma = cw.checked_mul(ch)?.checked_mul(2)?;
+  let samples = w.checked_mul(h)?.checked_add(chroma)?;
+  let frame_bytes = samples
+    .checked_mul(decoder.get_bytes_per_sample())?
+    .checked_add(b"FRAME\n".len())?;
+  let frames = usize::try_from(bytes / frame_bytes as u64).ok()?;
+  frames.checked_sub(skip).filter(|&n| n > 0)
+}
+
 impl Decoder for y4m::Decoder<Box<dyn Read + Send>> {
   fn get_video_details(&self) -> VideoDetails {
     let width = self.get_width();
@@ -105,5 +124,34 @@ pub const fn map_y4m_color_space(
     C422 | C422p10 | C422p12 => (Cs422, Colocated),
     C444 | C444p10 | C444p12 => (Cs444, Colocated),
     _ => unimplemented!(),
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn estimate_y4m_frames() {
+    // 5x3 luma with odd dimensions exercises chroma rounding.
+    for (format, payload) in [
+      ("mono", 15),
+      ("420", 27),
+      ("422", 33),
+      ("444", 45),
+      ("420p10", 54),
+      ("444p12", 90),
+    ] {
+      let header = format!("YUV4MPEG2 W5 H3 F24:1 C{format} XTEST=1\n");
+      let decoder = y4m::decode(header.as_bytes()).unwrap();
+      let len = header.len() as u64 + 5 * (payload + 6);
+      assert_eq!(estimate_frames(&decoder, Some(len), 0), Some(5));
+      assert_eq!(estimate_frames(&decoder, Some(len - 1), 0), Some(4));
+      assert_eq!(estimate_frames(&decoder, Some(len), 2), Some(3));
+      assert_eq!(estimate_frames(&decoder, Some(len), 5), None);
+      assert_eq!(estimate_frames(&decoder, Some(len), 6), None);
+      assert_eq!(estimate_frames(&decoder, Some(1), 0), None);
+      assert_eq!(estimate_frames(&decoder, None, 0), None);
+    }
   }
 }
