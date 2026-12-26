@@ -402,7 +402,10 @@ fn run() -> Result<(), error::CliError> {
     }
     Ok(d) => d,
   };
-  let video_info = y4m_dec.get_video_details();
+  let mut video_info = y4m_dec.get_video_details();
+  if let Some(ratio) = cli.pixel_aspect_ratio {
+    video_info.sample_aspect_ratio = ratio;
+  }
   let y4m_enc = cli.io.rec.map(|rec| {
     y4m::encode(
       video_info.width,

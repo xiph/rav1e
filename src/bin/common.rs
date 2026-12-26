@@ -225,6 +225,9 @@ pub struct CliOptions {
   /// the encoder choose (default)
   #[clap(long, help_heading = "LEVEL")]
   pub level: Option<String>,
+  /// Override the Y4M pixel aspect ratio (width:height, e.g. 4:3 or 32:27).
+  #[clap(long, value_parser = parse_pixel_aspect_ratio, help_heading = "VIDEO METADATA")]
+  pub pixel_aspect_ratio: Option<Rational>,
   /// Constant frame rate to set at the output (inferred from input when omitted)
   #[clap(long, value_parser, help_heading = "VIDEO METADATA")]
   pub frame_rate: Option<u64>,
@@ -346,6 +349,7 @@ pub struct ParsedCliOptions {
   pub limit: usize,
   pub color_range_specified: bool,
   pub override_time_base: bool,
+  pub pixel_aspect_ratio: Option<Rational>,
   pub skip: usize,
   pub verbose: Verboseness,
   pub benchmark: bool,
@@ -496,6 +500,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     limit,
     color_range_specified: matches.range.is_some(),
     override_time_base: matches.frame_rate.is_some(),
+    pixel_aspect_ratio: matches.pixel_aspect_ratio,
     metrics_enabled,
     skip: matches.skip,
     benchmark: matches.benchmark,
@@ -510,6 +515,17 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     #[cfg(feature = "unstable")]
     slots,
   })
+}
+
+fn parse_pixel_aspect_ratio(value: &str) -> Result<Rational, &'static str> {
+  use std::num::NonZeroU32;
+
+  const ERROR: &str = "expected two positive integers in WIDTH:HEIGHT form";
+  let (width, height) = value.split_once(':').ok_or(ERROR)?;
+  let parse = |n: &str| {
+    n.parse::<NonZeroU32>().map(|n| u64::from(n.get())).map_err(|_| ERROR)
+  };
+  Ok(Rational::new(parse(width)?, parse(height)?))
 }
 
 fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
