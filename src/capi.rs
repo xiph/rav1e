@@ -692,13 +692,13 @@ unsafe fn option_match(
     "min_quantizer" => enc.min_quantizer = value.parse().map_err(|_| ())?,
     "bitrate" => enc.bitrate = value.parse().map_err(|_| ())?,
 
-    "key_frame_interval" => {
+    "key_frame_interval" | "keyint" => {
       enc.set_key_frame_interval(
         enc.min_key_frame_interval,
         value.parse().map_err(|_| ())?,
       );
     }
-    "min_key_frame_interval" => {
+    "min_key_frame_interval" | "min_keyint" | "min-keyint" => {
       enc.set_key_frame_interval(
         value.parse().map_err(|_| ())?,
         enc.max_key_frame_interval,
@@ -760,8 +760,8 @@ unsafe fn option_match(
 /// - `"tile_cols"`: number of tiles vertically (must be a power of two, overridden by tiles if present), default `0`
 /// - `"min_quantizer"`: minimum allowed base quantizer to use in bitrate mode, default `0`
 /// - `"bitrate"`: target bitrate for the bitrate mode (required for two pass mode), default `0`
-/// - `"key_frame_interval"`: maximum interval between two keyframes, default `240`
-/// - `"min_key_frame_interval"`: minimum interval between two keyframes, default `12`
+/// - `"key_frame_interval"` (alias `"keyint"`): maximum interval between two keyframes, default `240`
+/// - `"min_key_frame_interval"` (aliases `"min_keyint"`, `"min-keyint"`): minimum interval between two keyframes, default `12`
 /// - `"switch_frame_interval"`: interval between switch frames, default `0`
 /// - `"reservoir_frame_delay"`: number of temporal units over which to distribute the reservoir usage, default `None`
 /// - `"rdo_lookahead_frames"`: number of frames to read ahead for the RDO lookahead computation, default `40`
@@ -1357,6 +1357,24 @@ mod test {
   use super::*;
 
   use std::ffi::CString;
+
+  #[test]
+  fn keyframe_interval_aliases() {
+    unsafe {
+      let cfg = rav1e_config_default();
+      let key = CString::new("keyint").unwrap();
+      assert_eq!(rav1e_config_parse_int(cfg, key.as_ptr(), 100), 0);
+      assert_eq!((*cfg).cfg.enc.max_key_frame_interval, 100);
+
+      for (name, interval) in [("min_keyint", 5), ("min-keyint", 8)] {
+        let key = CString::new(name).unwrap();
+        let value = CString::new(interval.to_string()).unwrap();
+        assert_eq!(rav1e_config_parse(cfg, key.as_ptr(), value.as_ptr()), 0);
+        assert_eq!((*cfg).cfg.enc.min_key_frame_interval, interval);
+      }
+      rav1e_config_unref(cfg);
+    }
+  }
 
   #[test]
   fn forward_opaque() {
