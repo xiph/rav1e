@@ -393,6 +393,45 @@ fn switch_frame_interval() {
 }
 
 #[test]
+#[cfg(not(feature = "dump_lookahead_data"))]
+fn still_picture_skips_motion_analysis() {
+  let mut enc = EncoderConfig::with_speed_preset(6);
+  enc.still_picture = true;
+  enc.width = 129;
+  enc.height = 97;
+  enc.tiles = 2;
+  enc.speed_settings.transform.tx_domain_distortion = false;
+  let mut ctx: Context<u8> =
+    Config::new().with_encoder_config(enc).new_context().unwrap();
+  ctx.send_frame(ctx.new_frame()).unwrap();
+  ctx.flush();
+  {
+    let fd = ctx.inner.frame_data[&0].as_ref().unwrap();
+    assert_eq!(fd.fs.input_hres.cfg.width, 0);
+    assert_eq!(fd.fs.input_qres.cfg.width, 0);
+    assert!(fd
+      .fs
+      .frame_me_stats
+      .read()
+      .unwrap()
+      .iter()
+      .all(|me| me.cols == 0));
+    assert!(fd
+      .fi
+      .coded_frame_data
+      .as_ref()
+      .unwrap()
+      .lookahead_intra_costs
+      .is_empty());
+  }
+  let packet = ctx.receive_packet().unwrap();
+  assert_eq!(packet.frame_type, FrameType::KEY);
+  assert!(packet.rec.is_some() && packet.source.is_some());
+  assert!(!packet.data.is_empty());
+  assert!(matches!(ctx.receive_packet(), Err(EncoderStatus::LimitReached)));
+}
+
+#[test]
 fn minimum_frame_delay() {
   let mut ctx = setup_encoder::<u8>(
     64,

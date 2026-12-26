@@ -17,6 +17,7 @@ use crate::color::ChromaSampling::Cs400;
 use crate::dist::get_satd;
 use crate::encoder::*;
 use crate::frame::*;
+use crate::me::FrameMEStats;
 use crate::partition::*;
 use crate::rate::{
   RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
@@ -212,8 +213,26 @@ pub(crate) struct FrameData<T: Pixel> {
 }
 
 impl<T: Pixel> FrameData<T> {
-  pub(crate) fn new(fi: FrameInvariants<T>, frame: Arc<Frame<T>>) -> Self {
-    let fs = FrameState::new_with_frame(&fi, frame);
+  fn new(
+    fi: FrameInvariants<T>, frame: Arc<Frame<T>>, needs_lookahead: bool,
+  ) -> Self {
+    let fs = if needs_lookahead {
+      FrameState::new_with_frame(&fi, frame)
+    } else {
+      // No subsequent frame can reference this picture. Omit downsampling
+      // and the motion grids, but retain the normal reconstruction buffer.
+      let rec = Arc::new(Frame::new(
+        frame.planes[0].cfg.width,
+        frame.planes[0].cfg.height,
+        fi.sequence.chroma_sampling,
+      ));
+      FrameState::new_with_frame_and_me_stats_and_rec(
+        &fi,
+        frame,
+        FrameMEStats::new_arc_array(0, 0),
+        rec,
+      )
+    };
     FrameData { fi, fs }
   }
 }
@@ -474,6 +493,14 @@ impl<T: Pixel> ContextInner<T> {
     cmp::min(next_detected.unwrap(), next_limit)
   }
 
+  // Only skip analysis once the frame count is known, including when
+  // encoding through the channel API. Diagnostic dumps need all planes.
+  fn needs_lookahead(&self) -> bool {
+    !self.config.still_picture
+      || self.limit != Some(1)
+      || cfg!(feature = "dump_lookahead_data")
+  }
+
   fn set_frame_properties(
     &mut self, output_frameno: u64,
   ) -> Result<(), EncoderStatus> {
@@ -489,7 +516,7 @@ impl<T: Pixel> ContextInner<T> {
           .unwrap()
           .as_ref()
           .unwrap();
-        FrameData::new(fi, frame.clone())
+        FrameData::new(fi, frame.clone(), self.needs_lookahead())
       }),
     );
 
@@ -901,10 +928,14 @@ impl<T: Pixel> ContextInner<T> {
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
     {
-      self
-        .compute_lookahead_motion_vectors(self.next_lookahead_output_frameno);
-      if self.config.temporal_rdo() {
-        self.compute_lookahead_intra_costs(self.next_lookahead_output_frameno);
+      if self.needs_lookahead() {
+        self.compute_lookahead_motion_vectors(
+          self.next_lookahead_output_frameno,
+        );
+        if self.config.temporal_rdo() {
+          self
+            .compute_lookahead_intra_costs(self.next_lookahead_output_frameno);
+        }
       }
       self.next_lookahead_output_frameno += 1;
     }
@@ -1521,7 +1552,7 @@ impl<T: Pixel> ContextInner<T> {
       return Err(EncoderStatus::LimitReached);
     }
 
-    if self.config.temporal_rdo() {
+    if self.needs_lookahead() && self.config.temporal_rdo() {
       // Compute the block importances for the current output frame.
       self.compute_block_importances();
     }
@@ -1543,11 +1574,17 @@ impl<T: Pixel> ContextInner<T> {
     input_frameno: u64, frame_type: FrameType, qp: u8,
     enc_stats: EncoderStats,
   ) -> Result<Packet<T>, EncoderStatus> {
-    let data = self.packet_data.clone();
-    self.packet_data.clear();
-    if write_temporal_delimiter(&mut self.packet_data).is_err() {
-      return Err(EncoderStatus::Failure);
-    }
+    let data = if self.config.still_picture && self.limit == Some(1) {
+      // There is no next packet. Transfer the buffer to the caller.
+      std::mem::take(&mut self.packet_data)
+    } else {
+      let data = self.packet_data.clone();
+      self.packet_data.clear();
+      if write_temporal_delimiter(&mut self.packet_data).is_err() {
+        return Err(EncoderStatus::Failure);
+      }
+      data
+    };
 
     self.frames_processed += 1;
     Ok(Packet {
