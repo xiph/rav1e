@@ -1110,6 +1110,29 @@ mod test {
   }
 
   #[test]
+  fn adaptive_cdf_round_trip() {
+    let mut fc = CDFContext::new(0);
+    let mut log = CDFContextLog::default();
+    let mut w = WriterEncoder::new();
+    let mut cdf = fc.partition_w8_cdf[0];
+    // Exercise every symbol, both adaptation rate changes and count saturation.
+    let symbols = [0, 0, 1, 3, 2, 1, 0, 3].into_iter().cycle().take(48);
+    for s in symbols.clone() {
+      let offset = fc.offset(&fc.partition_w8_cdf[0]);
+      w.symbol_with_update(s, offset, &mut log, &mut fc);
+    }
+    let bytes = w.done();
+    let mut r = Reader::new(&bytes);
+    for (i, expected) in symbols.enumerate() {
+      let s = r.symbol(&cdf) as u32;
+      assert_eq!(s, expected, "symbol {i}");
+      rust::update_cdf(&mut cdf, s);
+      assert_eq!(cdf[3] as usize, (i + 1).min(32));
+    }
+    assert_eq!(fc.partition_w8_cdf[0], cdf);
+  }
+
+  #[test]
   fn mixed() {
     let cdf = [7296, 3819, 1716, 0];
 
