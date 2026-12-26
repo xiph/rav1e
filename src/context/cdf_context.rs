@@ -584,6 +584,15 @@ pub struct ContextWriterCheckpoint {
   pub bc: BlockContextCheckpoint,
 }
 
+// Transform type trials code only the luma coefficients. The block
+// header (including the transform size) is written outside the trial.
+pub struct LumaCheckpoint {
+  fc: CDFContextCheckpoint,
+  x: usize,
+  above: [u8; MIB_SIZE],
+  left: [u8; MIB_SIZE],
+}
+
 struct CDFContextLogPartition<const CDF_LEN_MAX_PLUS_1: usize> {
   pub data: Vec<[u16; CDF_LEN_MAX_PLUS_1]>,
 }
@@ -723,23 +732,90 @@ impl<'a> ContextWriter<'a> {
       - (if element + 1 < cdf.len() { cdf[element] } else { 0 })
   }
 
-  pub fn checkpoint(
-    &self, tile_bo: &TileBlockOffset, chroma_sampling: ChromaSampling,
+  pub fn checkpoint<T: Pixel>(
+    &self, tile_bo: &TileBlockOffset, fi: &FrameInvariants<T>,
   ) -> ContextWriterCheckpoint {
     ContextWriterCheckpoint {
       fc: self.fc_log.checkpoint(),
-      bc: self.bc.checkpoint(tile_bo, chroma_sampling),
+      bc: self.bc.checkpoint(
+        tile_bo,
+        fi.sequence.chroma_sampling,
+        fi.tx_mode_select,
+      ),
     }
   }
 
   pub fn rollback(&mut self, checkpoint: &ContextWriterCheckpoint) {
-    self.fc_log.rollback(self.fc, &checkpoint.fc);
+    self.rollback_cdf(&checkpoint.fc);
     self.bc.rollback(&checkpoint.bc);
+  }
+
+  pub fn checkpoint_luma(&self, tile_bo: &TileBlockOffset) -> LumaCheckpoint {
+    let x = tile_bo.0.x & (COEFF_CONTEXT_MAX_WIDTH - MIB_SIZE);
+    let mut above = [0; MIB_SIZE];
+    above.copy_from_slice(&self.bc.above_coeff_context[0][x..][..MIB_SIZE]);
+    LumaCheckpoint {
+      fc: self.fc_log.checkpoint(),
+      x,
+      above,
+      left: self.bc.left_coeff_context[0],
+    }
+  }
+
+  pub fn rollback_luma(&mut self, checkpoint: &LumaCheckpoint) {
+    self.rollback_cdf(&checkpoint.fc);
+    let x = checkpoint.x & (COEFF_CONTEXT_MAX_WIDTH - MIB_SIZE);
+    self.bc.above_coeff_context[0][x..][..MIB_SIZE]
+      .copy_from_slice(&checkpoint.above);
+    self.bc.left_coeff_context[0] = checkpoint.left;
+  }
+
+  fn rollback_cdf(&mut self, checkpoint: &CDFContextCheckpoint) {
+    self.fc_log.rollback(self.fc, checkpoint);
     #[cfg(feature = "desync_finder")]
     {
       if self.fc_map.is_some() {
         self.fc_map = Some(FieldMap { map: self.fc.build_map() });
       }
+    }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::{
+    BlockContext, BlockOffset, CDFContext, ContextWriter, FrameBlocks,
+    TileBlockOffset, MIB_SIZE,
+  };
+
+  #[test]
+  fn luma_checkpoint_restores_coefficients_and_probabilities() {
+    let mut frame = FrameBlocks::new(2 * MIB_SIZE, MIB_SIZE);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(0);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let bo = TileBlockOffset(BlockOffset { x: MIB_SIZE + 1, y: 0 });
+    cw.bc.above_coeff_context[0][MIB_SIZE] = 1;
+    cw.bc.left_coeff_context[0][MIB_SIZE - 1] = 2;
+    let update = |cw: &mut ContextWriter, value| {
+      let small = cw.fc.offset(&cw.fc.partition_w8_cdf[0]);
+      let large = cw.fc.offset(&cw.fc.partition_w128_cdf[0]);
+      cw.fc_log.push(cw.fc, small)[0] = value;
+      cw.fc_log.push(cw.fc, large)[0] = value + 1;
+    };
+    // Leave entries in both logs before starting the transform search.
+    update(&mut cw, 3);
+    let checkpoint = cw.checkpoint_luma(&bo);
+
+    for value in [5, 6] {
+      cw.bc.above_coeff_context[0][MIB_SIZE] = value;
+      cw.bc.left_coeff_context[0][MIB_SIZE - 1] = value;
+      update(&mut cw, value as u16);
+      cw.rollback_luma(&checkpoint);
+      assert_eq!(cw.bc.above_coeff_context[0][MIB_SIZE], 1);
+      assert_eq!(cw.bc.left_coeff_context[0][MIB_SIZE - 1], 2);
+      assert_eq!(cw.fc.partition_w8_cdf[0][0], 3);
+      assert_eq!(cw.fc.partition_w128_cdf[0][0], 4);
     }
   }
 }

@@ -743,7 +743,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
     && fi.config.speed_settings.transform.rdo_tx_decision
     && !is_inter;
   let rdo_tx_depth = if do_rdo_tx_size { 2 } else { 0 };
-  let mut cw_checkpoint: Option<ContextWriterCheckpoint> = None;
+  let mut cw_checkpoint = None;
 
   for _ in 0..=rdo_tx_depth {
     let tx_set = get_tx_set(tx_size, is_inter, fi.use_reduced_tx_set);
@@ -761,20 +761,11 @@ pub fn rdo_tx_size_type<T: Pixel>(
       if do_rdo_tx_type { RAV1E_TX_TYPES } else { &[TxType::DCT_DCT] };
 
     // Luma plane transform type decision
+    let checkpoint =
+      cw_checkpoint.get_or_insert_with(|| cw.checkpoint_luma(&tile_bo));
     let (tx_type, rd_cost) = rdo_tx_type_decision(
-      fi,
-      ts,
-      cw,
-      &mut cw_checkpoint,
-      luma_mode,
-      ref_frames,
-      mvs,
-      bsize,
-      tile_bo,
-      tx_size,
-      tx_set,
-      tx_types,
-      best_rd,
+      fi, ts, cw, checkpoint, luma_mode, ref_frames, mvs, bsize, tile_bo,
+      tx_size, tx_set, tx_types, best_rd,
     );
 
     if rd_cost < best_rd {
@@ -966,7 +957,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   inter_cfg: &InterConfig,
 ) -> PartitionParameters {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  let cw_checkpoint = cw.checkpoint(&tile_bo, fi);
 
   let rdo_type = if fi.use_tx_domain_rate {
     RDOType::TxDistEstRate
@@ -1013,8 +1004,9 @@ pub fn rdo_mode_decision<T: Pixel>(
   if best.pred_mode_luma.is_intra() && is_chroma_block && bsize.cfl_allowed() {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
+    // Each mode trial has already rolled the writer back to the block's
+    // checkpoint. Reuse it for the CfL trials.
     let chroma_mode = PredictionMode::UV_CFL_PRED;
-    let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
     let mut wr = WriterCounter::new();
     let angle_delta = AngleDelta { y: best.angle_delta.y, uv: 0 };
 
@@ -1689,18 +1681,15 @@ pub fn rdo_cfl_alpha<T: Pixel>(
 }
 
 /// RDO-based transform type decision
-/// If `cw_checkpoint` is `None`, a checkpoint for cw's (`ContextWriter`) current
-/// state is created and stored for later use.
+/// The caller keeps a single luma checkpoint across all transform sizes.
 ///
 /// # Panics
 ///
-/// - If a writer checkpoint is never created before or within the function.
-///   This should never happen and indicates a development error.
 /// - If the best RD found is negative.
 ///   This should never happen and indicates a development error.
 pub fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
+  cw: &mut ContextWriter, cw_checkpoint: &LumaCheckpoint,
   mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
   bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
   tx_types: &[TxType], cur_best_rd: f64,
@@ -1713,13 +1702,6 @@ pub fn rdo_tx_type_decision<T: Pixel>(
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
   let is_inter = !mode.is_intra();
-
-  if cw_checkpoint.is_none() {
-    // Only run the first call
-    // Prevents creating multiple checkpoints for own version of cw
-    *cw_checkpoint =
-      Some(cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling));
-  }
 
   let rdo_type = if fi.use_tx_domain_distortion {
     RDOType::TxDistRealRate
@@ -1796,7 +1778,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
     } else {
       compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, true)
     };
-    cw.rollback(cw_checkpoint.as_ref().unwrap());
+    cw.rollback_luma(cw_checkpoint);
 
     let rd = compute_rd_cost(fi, rate, distortion);
 
@@ -1957,7 +1939,7 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
   let mut best_rd = cached_block.rd_cost;
   let mut best_pred_modes = cached_block.part_modes.clone();
 
-  let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  let cw_checkpoint = cw.checkpoint(&tile_bo, fi);
   let w_pre_checkpoint = w_pre_cdef.checkpoint();
   let w_post_checkpoint = w_post_cdef.checkpoint();
 

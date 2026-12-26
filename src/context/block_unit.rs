@@ -219,8 +219,8 @@ pub struct BlockContextCheckpoint {
   above_partition_context: [u8; MIB_SIZE >> 1],
   // left context is also at 8x8 granularity
   left_partition_context: [u8; MIB_SIZE >> 1],
-  above_tx_context: [u8; MIB_SIZE],
-  left_tx_context: [u8; MIB_SIZE],
+  // Transform size contexts only change when tx_mode_select is set.
+  tx_context: Option<([u8; MIB_SIZE], [u8; MIB_SIZE])>,
   above_coeff_context: [[u8; MIB_SIZE]; MAX_PLANES],
   left_coeff_context: [[u8; MIB_SIZE]; MAX_PLANES],
 }
@@ -262,6 +262,7 @@ impl<'a> BlockContext<'a> {
 
   pub fn checkpoint(
     &self, tile_bo: &TileBlockOffset, chroma_sampling: ChromaSampling,
+    tx_mode_select: bool,
   ) -> BlockContextCheckpoint {
     let x = tile_bo.0.x & (COEFF_CONTEXT_MAX_WIDTH - MIB_SIZE);
     let mut checkpoint = BlockContextCheckpoint {
@@ -270,17 +271,18 @@ impl<'a> BlockContext<'a> {
       cdef_coded: self.cdef_coded,
       above_partition_context: [0; MIB_SIZE >> 1],
       left_partition_context: self.left_partition_context,
-      above_tx_context: [0; MIB_SIZE],
-      left_tx_context: self.left_tx_context,
+      tx_context: None,
       above_coeff_context: [[0; MIB_SIZE]; MAX_PLANES],
       left_coeff_context: self.left_coeff_context,
     };
     checkpoint.above_partition_context.copy_from_slice(
       &self.above_partition_context[(x >> 1)..][..(MIB_SIZE >> 1)],
     );
-    checkpoint
-      .above_tx_context
-      .copy_from_slice(&self.above_tx_context[x..][..MIB_SIZE]);
+    if tx_mode_select {
+      let mut above = [0; MIB_SIZE];
+      above.copy_from_slice(&self.above_tx_context[x..][..MIB_SIZE]);
+      checkpoint.tx_context = Some((above, self.left_tx_context));
+    }
     let num_planes =
       if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
     for (p, (dst, src)) in checkpoint
@@ -302,9 +304,10 @@ impl<'a> BlockContext<'a> {
     self.above_partition_context[(x >> 1)..][..(MIB_SIZE >> 1)]
       .copy_from_slice(&checkpoint.above_partition_context);
     self.left_partition_context = checkpoint.left_partition_context;
-    self.above_tx_context[x..][..MIB_SIZE]
-      .copy_from_slice(&checkpoint.above_tx_context);
-    self.left_tx_context = checkpoint.left_tx_context;
+    if let Some((above, left)) = &checkpoint.tx_context {
+      self.above_tx_context[x..][..MIB_SIZE].copy_from_slice(above);
+      self.left_tx_context = *left;
+    }
     let num_planes =
       if checkpoint.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
     for (p, (dst, src)) in self
@@ -2016,5 +2019,36 @@ impl ContextWriter<'_> {
     BlockContext::set_dc_sign(&mut new_cul_level, i32::cast_from(coeffs[0]));
 
     new_cul_level
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::{
+    BlockContext, BlockOffset, ChromaSampling, FrameBlocks, TileBlockOffset,
+    MIB_SIZE,
+  };
+
+  #[test]
+  fn checkpoint_tx_context_only_when_selected() {
+    let mut frame = FrameBlocks::new(2 * MIB_SIZE, MIB_SIZE);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut bc = BlockContext::new(&mut blocks);
+    let bo = TileBlockOffset(BlockOffset { x: MIB_SIZE, y: 0 });
+    for select in [false, true] {
+      bc.above_tx_context[MIB_SIZE] = 1;
+      bc.left_tx_context[0] = 2;
+      bc.left_coeff_context[0][0] = 3;
+      let checkpoint = bc.checkpoint(&bo, ChromaSampling::Cs420, select);
+      assert_eq!(checkpoint.tx_context.is_some(), select);
+
+      bc.above_tx_context[MIB_SIZE] = 4;
+      bc.left_tx_context[0] = 5;
+      bc.left_coeff_context[0][0] = 6;
+      bc.rollback(&checkpoint);
+      assert_eq!(bc.above_tx_context[MIB_SIZE], if select { 1 } else { 4 });
+      assert_eq!(bc.left_tx_context[0], if select { 2 } else { 5 });
+      assert_eq!(bc.left_coeff_context[0][0], 3);
+    }
   }
 }
