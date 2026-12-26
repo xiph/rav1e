@@ -213,7 +213,24 @@ pub(crate) struct FrameData<T: Pixel> {
 
 impl<T: Pixel> FrameData<T> {
   pub(crate) fn new(fi: FrameInvariants<T>, frame: Arc<Frame<T>>) -> Self {
-    let fs = FrameState::new_with_frame(&fi, frame);
+    let fs = if fi.is_show_existing_frame() {
+      // Only the queue knows this is a show-existing packet. Keep the
+      // reconstruction and source, but skip motion storage and downscaling.
+      let cfg = &frame.planes[0].cfg;
+      let rec = Arc::new(Frame::new(
+        cfg.width,
+        cfg.height,
+        fi.sequence.chroma_sampling,
+      ));
+      FrameState::new_with_frame_and_me_stats_and_rec(
+        &fi,
+        frame,
+        crate::me::FrameMEStats::new_arc_array(0, 0),
+        rec,
+      )
+    } else {
+      FrameState::new_with_frame(&fi, frame)
+    };
     FrameData { fi, fs }
   }
 }
@@ -867,11 +884,8 @@ impl<T: Pixel> ContextInner<T> {
         // We use the cached values from scenechange above if available,
         // otherwise we need to calculate them here.
         let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
-        let mut temp_plane = frame.planes[0].clone();
-
         estimate_intra_costs(
-          &mut temp_plane,
-          &**frame,
+          frame,
           fi.sequence.bit_depth,
           fi.cpu_feature_level,
         )
@@ -936,56 +950,58 @@ impl<T: Pixel> ContextInner<T> {
             .zip(block_importances.iter())
             .zip(me_stats_line.iter().step_by(2))
             .enumerate()
-            .map(move |(x, ((&intra_cost, &future_importance), &me_stat))| {
-              let mv = me_stat.mv;
+            .filter_map(
+              move |(x, ((&intra_cost, &future_importance), &me_stat))| {
+                // SATD is nonnegative. A zero intra cost cannot contribute
+                // any importance, even when later frames depend on this block.
+                if intra_cost == 0 {
+                  return None;
+                }
+                let mv = me_stat.mv;
 
-              // Coordinates of the top-left corner of the reference block, in MV
-              // units.
-              let reference_x =
-                x as i64 * IMP_BLOCK_SIZE_IN_MV_UNITS + mv.col as i64;
-              let reference_y =
-                y as i64 * IMP_BLOCK_SIZE_IN_MV_UNITS + mv.row as i64;
+                // Coordinates of the top-left corner of the reference block, in MV
+                // units.
+                let reference_x =
+                  x as i64 * IMP_BLOCK_SIZE_IN_MV_UNITS + mv.col as i64;
+                let reference_y =
+                  y as i64 * IMP_BLOCK_SIZE_IN_MV_UNITS + mv.row as i64;
 
-              let region_org = plane_org.region(Area::Rect {
-                x: (x * IMPORTANCE_BLOCK_SIZE) as isize,
-                y: (y * IMPORTANCE_BLOCK_SIZE) as isize,
-                width: IMPORTANCE_BLOCK_SIZE,
-                height: IMPORTANCE_BLOCK_SIZE,
-              });
+                let region_org = plane_org.region(Area::Rect {
+                  x: (x * IMPORTANCE_BLOCK_SIZE) as isize,
+                  y: (y * IMPORTANCE_BLOCK_SIZE) as isize,
+                  width: IMPORTANCE_BLOCK_SIZE,
+                  height: IMPORTANCE_BLOCK_SIZE,
+                });
 
-              let region_ref = plane_ref.region(Area::Rect {
-                x: reference_x as isize
-                  / IMP_BLOCK_MV_UNITS_PER_PIXEL as isize,
-                y: reference_y as isize
-                  / IMP_BLOCK_MV_UNITS_PER_PIXEL as isize,
-                width: IMPORTANCE_BLOCK_SIZE,
-                height: IMPORTANCE_BLOCK_SIZE,
-              });
+                let region_ref = plane_ref.region(Area::Rect {
+                  x: reference_x as isize
+                    / IMP_BLOCK_MV_UNITS_PER_PIXEL as isize,
+                  y: reference_y as isize
+                    / IMP_BLOCK_MV_UNITS_PER_PIXEL as isize,
+                  width: IMPORTANCE_BLOCK_SIZE,
+                  height: IMPORTANCE_BLOCK_SIZE,
+                });
 
-              let inter_cost = get_satd(
-                &region_org,
-                &region_ref,
-                bsize.width(),
-                bsize.height(),
-                bit_depth,
-                fi.cpu_feature_level,
-              ) as f32;
+                let inter_cost = get_satd(
+                  &region_org,
+                  &region_ref,
+                  bsize.width(),
+                  bsize.height(),
+                  bit_depth,
+                  fi.cpu_feature_level,
+                ) as f32;
 
-              let intra_cost = intra_cost as f32;
-              //          let intra_cost = lookahead_intra_costs[x] as f32;
-              //          let future_importance = block_importances[x];
-
-              let propagate_fraction = if intra_cost <= inter_cost {
-                0.
-              } else {
-                1. - inter_cost / intra_cost
-              };
-
-              let propagate_amount = (intra_cost + future_importance)
-                * propagate_fraction
-                / len as f32;
-              (propagate_amount, reference_x, reference_y)
-            })
+                let intra_cost = intra_cost as f32;
+                if inter_cost >= intra_cost {
+                  return None;
+                }
+                let propagate_fraction = 1. - inter_cost / intra_cost;
+                let propagate_amount = (intra_cost + future_importance)
+                  * propagate_fraction
+                  / len as f32;
+                Some((propagate_amount, reference_x, reference_y))
+              },
+            )
         },
       )
       .for_each(|(propagate_amount, reference_x, reference_y)| {
@@ -1006,6 +1022,14 @@ impl<T: Pixel> ContextInner<T> {
                 propagate_amount * fraction;
             }
           };
+
+        // An aligned prediction overlaps only the top-left block.
+        if reference_x % IMP_BLOCK_SIZE_IN_MV_UNITS == 0
+          && reference_y % IMP_BLOCK_SIZE_IN_MV_UNITS == 0
+        {
+          propagate(reference_x, reference_y, 1.);
+          return;
+        }
 
         // Coordinates of the top-left corner of the block intersecting the
         // reference block from the top-left.
@@ -1177,6 +1201,11 @@ impl<T: Pixel> ContextInner<T> {
             fi.rec_buffer.frames[rec_index as usize].as_ref().unwrap();
           let reference_frame = &reference.frame;
           let reference_output_frameno = reference.output_frameno;
+          // An already encoded reference cannot affect this or a future
+          // importance pass. Keep len unchanged for the remaining references.
+          if reference_output_frameno < output_framenos[0] {
+            return;
+          }
           let me_stats = &lookahead_me_stats[mv_index];
 
           // We should never use frame as its own reference.
@@ -1733,5 +1762,79 @@ impl<T: Pixel> ContextInner<T> {
       //  the counts from and past the last keyframe.
       (prev_keyframe_nframes, prev_keyframe_ntus)
     }
+  }
+}
+
+#[cfg(test)]
+mod lookahead_tests {
+  use super::*;
+  use crate::me::FrameMEStats;
+
+  fn key_frame() -> FrameInvariants<u8> {
+    let config =
+      Arc::new(EncoderConfig { width: 16, height: 16, ..Default::default() });
+    let sequence = Arc::new(Sequence::new(&config));
+    FrameInvariants::new_key_frame(config, sequence, 0, Box::new([]))
+  }
+
+  #[test]
+  fn show_existing_omits_only_search_storage() {
+    let fi = key_frame();
+    let frame = Arc::new(Frame::new(16, 16, fi.sequence.chroma_sampling));
+    let repeat = FrameData::new(fi.clone_without_coded_data(), frame.clone());
+    let normal = FrameData::new(fi, frame.clone());
+    assert!(Arc::ptr_eq(&repeat.fs.input, &frame));
+    assert_eq!(repeat.fs.rec.planes[0].cfg.width, 16);
+    assert_eq!(repeat.fs.rec.planes[0].cfg.height, 16);
+    assert_eq!(repeat.fs.input_hres.cfg.width, 0);
+    assert_eq!(repeat.fs.input_qres.cfg.width, 0);
+    assert_eq!(normal.fs.input_hres.cfg.width, 8);
+    assert_eq!(normal.fs.input_qres.cfg.width, 4);
+    for grid in repeat.fs.frame_me_stats.read().unwrap().iter() {
+      assert_eq!((grid.cols, grid.rows), (0, 0));
+    }
+    for grid in normal.fs.frame_me_stats.read().unwrap().iter() {
+      assert_eq!((grid.cols, grid.rows), (4, 4));
+    }
+  }
+
+  #[test]
+  fn propagate_zero_aligned_and_fractional_blocks() {
+    let mut fi = key_frame();
+    let data = fi.coded_frame_data.as_mut().unwrap();
+    data.lookahead_intra_costs = vec![0, 8, 16, 32].into_boxed_slice();
+    data.block_importances.copy_from_slice(&[12., 0., 2., 4.]);
+    let mut frame = Frame::<u8>::new(16, 16, fi.sequence.chroma_sampling);
+    frame.planes[0].data.fill(128);
+    let mut stats = FrameMEStats::new(4, 4);
+    // The second block overlaps the first by half. The third stays put,
+    // and the last is aligned but outside the visible reference grid.
+    stats[0][2].mv.col = -32;
+    stats[2][2].mv.col = 64;
+    let mut importance = [1.; 4];
+    ContextInner::update_block_importances(
+      &fi,
+      &stats,
+      &frame,
+      &frame,
+      8,
+      BlockSize::BLOCK_8X8,
+      2,
+      &mut importance,
+    );
+    assert_eq!(importance, [3., 3., 10., 1.]);
+    let mut other = frame.clone();
+    other.planes[0].data.fill(255);
+    ContextInner::update_block_importances(
+      &fi,
+      &stats,
+      &frame,
+      &other,
+      8,
+      BlockSize::BLOCK_8X8,
+      2,
+      &mut importance,
+    );
+    assert_eq!(importance, [3., 3., 10., 1.]);
   }
 }
