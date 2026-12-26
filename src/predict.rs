@@ -309,26 +309,41 @@ impl PredictionMode {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
-
     if let Some(ref rec) =
       fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
     {
-      let (row_frac, col_frac, src) =
-        PredictionMode::get_mv_params(&rec.frame.planes[p], frame_po, mv);
-      put_8tap(
+      Self::predict_inter_from_plane(
+        fi,
+        &rec.frame.planes[p],
+        frame_po,
         dst,
-        src,
         width,
         height,
-        col_frac,
-        row_frac,
-        mode,
-        mode,
-        fi.sequence.bit_depth,
-        fi.cpu_feature_level,
+        mv,
       );
     }
+  }
+
+  #[inline]
+  pub(crate) fn predict_inter_from_plane<T: Pixel>(
+    fi: &FrameInvariants<T>, plane: &Plane<T>, frame_po: PlaneOffset,
+    dst: &mut PlaneRegionMut<'_, T>, width: usize, height: usize,
+    mv: MotionVector,
+  ) {
+    let mode = fi.default_filter;
+    let (row_frac, col_frac, src) = Self::get_mv_params(plane, frame_po, mv);
+    put_8tap(
+      dst,
+      src,
+      width,
+      height,
+      col_frac,
+      row_frac,
+      mode,
+      mode,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
   }
 
   /// Inter prediction with two references.
