@@ -451,14 +451,14 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     None => None,
   };
 
-  let os_input = &matches.input;
   let io = EncoderIO {
-    input: match os_input.to_str() {
-      Some("-") => Box::new(io::stdin()) as Box<dyn Read + Send>,
-      _ => Box::new(
-        File::open(os_input)
+    input: if matches.input.as_os_str() == "-" {
+      Box::new(io::stdin())
+    } else {
+      Box::new(
+        File::open(&matches.input)
           .map_err(|e| e.context("Cannot open input file"))?,
-      ) as Box<dyn Read + Send>,
+      )
     },
     output: create_muxer(&matches.output, matches.overwrite)?,
     rec,

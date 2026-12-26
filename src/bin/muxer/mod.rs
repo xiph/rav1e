@@ -39,23 +39,15 @@ pub fn create_muxer<P: AsRef<Path>>(
     IvfMuxer::check_file(path.as_ref())?;
   }
 
-  if let Some(path) = path.as_ref().to_str() {
-    if path == "-" {
-      return IvfMuxer::open(path);
+  // Keep the path in its native encoding. As before, use IVF when there
+  // is no extension or the extension is not UTF-8.
+  if let Some(ext) = path.as_ref().extension().and_then(OsStr::to_str) {
+    if !ext.eq_ignore_ascii_case("ivf") {
+      return Err(CliError::new(&format!(
+        "{ext} is not a supported extension, please change to .ivf"
+      )));
     }
   }
 
-  let ext = path
-    .as_ref()
-    .extension()
-    .and_then(OsStr::to_str)
-    .map(str::to_lowercase)
-    .unwrap_or_else(|| "ivf".into());
-
-  match &ext[..] {
-    "ivf" => IvfMuxer::open(path),
-    _e => {
-      panic!("{ext} is not a supported extension, please change to .ivf");
-    }
-  }
+  IvfMuxer::open(path)
 }

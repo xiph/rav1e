@@ -57,6 +57,54 @@ mod binary {
     cmd
   }
 
+  #[test]
+  fn dash_uses_standard_streams() {
+    let result = get_rav1e_command(false)
+      .args(["--limit", "1", "--speed", "10", "-o", "-", "-"])
+      .write_stdin(get_y4m_input())
+      .assert()
+      .success();
+    assert!(result.get_output().stdout.starts_with(b"DKIF"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = get_tempfile_path("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join(OsStr::from_bytes(b"in\xff.y4m"));
+    std::fs::write(&input, get_y4m_input()).unwrap();
+    for name in [b"out\xff.IvF".as_slice(), b"out.\xfe"] {
+      let output = dir.join(OsStr::from_bytes(name));
+      get_rav1e_command(false)
+        .args(["--limit", "1", "--speed", "10", "-o"])
+        .arg(&output)
+        .arg(&input)
+        .assert()
+        .success();
+      assert!(std::fs::read(output).unwrap().starts_with(b"DKIF"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn unsupported_extension_returns_error() {
+    let output = get_tempfile_path("mp4");
+    let result = get_rav1e_command(false)
+      .arg("-o")
+      .arg(&output)
+      .arg("-")
+      .assert()
+      .failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(stderr.contains("not a supported extension"));
+    assert!(!stderr.contains("panicked"));
+    assert!(!output.exists());
+  }
+
   #[interpolate_test(low_bitdepth, false)]
   #[interpolate_test(high_bitdepth, true)]
   fn one_pass_qp_based(high_bitdepth: bool) {
