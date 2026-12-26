@@ -1634,6 +1634,8 @@ impl<T: Pixel> ContextInner<T> {
       }
       acc[FRAME_SUBTYPE_I] += 1;
     }
+    let last_known_output =
+      self.frame_data.keys().next_back().copied().unwrap_or(0);
     let mut output_frameno = self.output_frameno;
     let mut ntus = 0;
     // Does not include SEF frames.
@@ -1707,15 +1709,35 @@ impl<T: Pixel> ContextInner<T> {
         output_frameno += 1;
         continue;
       }
-      if self.inter_cfg.get_show_existing_frame(idx_in_group_output) {
-        acc[FRAME_SUBTYPE_SEF] += 1;
-      } else {
-        // TODO: Implement golden P-frames.
-        let fti = FRAME_SUBTYPE_P
-          + (self.inter_cfg.get_level(idx_in_group_output) as usize);
-        acc[fti] += 1;
-        nframes_total += 1;
+      let mut count_inter = |idx, count| {
+        if self.inter_cfg.get_show_existing_frame(idx) {
+          acc[FRAME_SUBTYPE_SEF] += count;
+        } else {
+          // TODO: Implement golden P-frames.
+          let fti = FRAME_SUBTYPE_P + self.inter_cfg.get_level(idx) as usize;
+          acc[fti] += count;
+          nframes_total += count;
+        }
+      };
+      // Beyond lookahead, complete groups repeat until the next keyframe.
+      // The first output references the last input in its group, so it
+      // must be strictly before that keyframe. Leave partial groups to
+      // the frame-by-frame path.
+      if output_frameno > last_known_output && idx_in_group_output == 0 {
+        let len = self.inter_cfg.group_input_len;
+        let groups = (next_keyframe_input_frameno - input_frameno)
+          .div_ceil(len)
+          .min((reservoir_frame_delay - ntus) as u64 / len);
+        if groups > 1 {
+          for idx in 0..self.inter_cfg.group_output_len {
+            count_inter(idx, groups as i32);
+          }
+          ntus += (groups * len) as i32;
+          output_frameno += groups * self.inter_cfg.group_output_len;
+          continue;
+        }
       }
+      count_inter(idx_in_group_output, 1);
       if self.inter_cfg.get_show_frame(idx_in_group_output) {
         ntus += 1;
       }
