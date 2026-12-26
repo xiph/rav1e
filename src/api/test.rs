@@ -98,6 +98,49 @@ fn fill_frame_const<T: Pixel>(frame: &mut Frame<T>, value: T) {
 mod channel {
   use super::*;
 
+  #[test]
+  fn parallel_gops_with_small_thread_pool() {
+    // Use a timeout so a scheduling regression cannot hang the test suite.
+    for (threads, frames) in [(1, 41), (3, 41), (1, 0)] {
+      let (done, result) = std::sync::mpsc::channel();
+      std::thread::spawn(move || {
+        let cfg = setup_config(
+          64,
+          64,
+          10,
+          100,
+          8,
+          ChromaSampling::Cs420,
+          8,
+          8,
+          0,
+          false,
+          0,
+          true,
+          10,
+          None,
+        )
+        .with_threads(threads)
+        .with_parallel_gops(2);
+        let (mut input, output) = cfg.new_channel::<u8>().unwrap();
+        for _ in 0..frames {
+          assert!(input.send(input.new_frame()).is_ok());
+        }
+        drop(input);
+        let mut count = 0;
+        while let Ok(packet) = output.recv() {
+          assert_eq!(packet.input_frameno, count);
+          count += 1;
+        }
+        done.send(count).unwrap();
+      });
+      assert_eq!(
+        result.recv_timeout(std::time::Duration::from_secs(30)).unwrap(),
+        frames
+      );
+    }
+  }
+
   #[interpolate_test(low_latency_no_scene_change, true, true)]
   #[interpolate_test(reorder_no_scene_change, false, true)]
   #[interpolate_test(low_latency_scene_change_detection, true, false)]
