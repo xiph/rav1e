@@ -2426,6 +2426,17 @@ fn level_accepts_normal_frame_rates() {
 }
 
 #[test]
+fn level_rejects_large_pictures() {
+  // Within the width and height limits, but above MaxPicSize
+  for level_idx in [8, 9] {
+    assert_eq!(
+      validate_level(Some(level_idx), (4096, 2176), (1, 1), 0, false),
+      LEVEL_EXCEEDED
+    );
+  }
+}
+
+#[test]
 fn level_rejects_high_display_rate() {
   // Exactly MaxDisplayRate for level 4.0, then just above it
   let size = (2048, 1152);
