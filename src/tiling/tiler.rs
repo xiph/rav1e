@@ -804,6 +804,28 @@ pub mod test {
   }
 
   #[test]
+  fn direct_tile_state_has_coding_scratch() {
+    let (fi, mut fs, _, _) = setup(160, 144);
+    // The bottom-right tile occupies only part of its superblock.
+    let sbo = PlaneSuperBlockOffset(SuperBlockOffset { x: 2, y: 2 });
+    let stats = fs.frame_me_stats.clone();
+    let mut stats = stats.write().unwrap();
+    let ts =
+      TileStateMut::new(&mut fs, sbo, fi.sb_size_log2(), 32, 16, &mut *stats);
+
+    // Unlike a deferred view, the public constructor is ready for coding.
+    assert_eq!((ts.mi_width, ts.mi_height), (8, 4));
+    let last_row = &ts.coded_block_info[3];
+    assert_eq!(last_row.len(), 8);
+    assert_eq!(last_row[7].luma_mode, PredictionMode::DC_PRED);
+    let scratch = &ts.integral_buffer;
+    for plane in [&scratch.integral_image, &scratch.sq_integral_image] {
+      assert_eq!(plane.len(), SOLVE_IMAGE_SIZE);
+      assert!(plane.iter().all(|&v| v == 0));
+    }
+  }
+
+  #[test]
   fn tile_scratch_can_be_deferred_until_encoding() {
     let (fi, mut fs, mut blocks, frame_rate) = setup(160, 144);
     let ti = TilingInfo::from_target_tiles(
