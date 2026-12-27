@@ -1799,6 +1799,50 @@ mod lookahead_tests {
   }
 
   #[test]
+  fn importance_stays_in_the_lookahead_window() {
+    use crate::api::{Config, SceneDetectionSpeed};
+
+    let mut enc = EncoderConfig::with_speed_preset(10);
+    enc.width = 16;
+    enc.height = 16;
+    enc.low_latency = true;
+    enc.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;
+    enc.speed_settings.transform.tx_domain_distortion = false;
+    enc.speed_settings.multiref = true;
+    enc.speed_settings.rdo_lookahead_frames = 2;
+    let mut ctx = Config::new()
+      .with_encoder_config(enc)
+      .with_threads(1)
+      .new_context::<u8>()
+      .unwrap();
+    for _ in 0..3 {
+      let mut frame = ctx.new_frame();
+      frame.planes[0].data.fill(72);
+      ctx.send_frame(frame).unwrap();
+    }
+    ctx.flush();
+
+    // Keep frame 0 in the queue but move the window past it. Frame 2
+    // matches both references exactly, so frame 1 still gets half.
+    let inner = &mut ctx.inner;
+    inner.output_frameno = 1;
+    inner.compute_block_importances();
+    let data = |i| {
+      inner.frame_data[&i]
+        .as_ref()
+        .unwrap()
+        .fi
+        .coded_frame_data
+        .as_ref()
+        .unwrap()
+    };
+    let cost = data(2).lookahead_intra_costs[0];
+    assert!(cost > 0);
+    assert_eq!(data(0).block_importances[0], 0.);
+    assert_eq!(data(1).block_importances[0], cost as f32 / 2.);
+  }
+
+  #[test]
   fn propagate_zero_aligned_and_fractional_blocks() {
     let mut fi = key_frame();
     let data = fi.coded_frame_data.as_mut().unwrap();
