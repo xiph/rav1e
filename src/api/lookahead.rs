@@ -28,11 +28,20 @@ pub(crate) const IMP_BLOCK_AREA_IN_MV_UNITS: i64 =
 
 #[profiling::function]
 pub(crate) fn estimate_intra_costs<T: Pixel>(
-  temp_plane: &mut Plane<T>, frame: &Frame<T>, bit_depth: usize,
-  cpu_feature_level: CpuFeatureLevel,
+  frame: &Frame<T>, bit_depth: usize, cpu_feature_level: CpuFeatureLevel,
 ) -> Box<[u32]> {
   let plane = &frame.planes[0];
-  let plane_after_prediction = temp_plane;
+  // DC prediction overwrites one complete block. Keep the same
+  // tile-relative origin for every prediction and reuse its destination.
+  let mut prediction =
+    Plane::<T>::new(IMPORTANCE_BLOCK_SIZE, IMPORTANCE_BLOCK_SIZE, 0, 0, 0, 0);
+  let mut dst = prediction.as_region_mut();
+  let tile = TileRect {
+    x: 0,
+    y: 0,
+    width: IMPORTANCE_BLOCK_SIZE,
+    height: IMPORTANCE_BLOCK_SIZE,
+  };
 
   let bsize = BlockSize::from_width_and_height(
     IMPORTANCE_BLOCK_SIZE,
@@ -73,22 +82,9 @@ pub(crate) fn estimate_intra_costs<T: Pixel>(
         IntraParam::None,
       );
 
-      let mut plane_after_prediction_region = plane_after_prediction
-        .region_mut(Area::Rect {
-          x: (x * IMPORTANCE_BLOCK_SIZE) as isize,
-          y: (y * IMPORTANCE_BLOCK_SIZE) as isize,
-          width: IMPORTANCE_BLOCK_SIZE,
-          height: IMPORTANCE_BLOCK_SIZE,
-        });
-
       PredictionMode::DC_PRED.predict_intra(
-        TileRect {
-          x: x * IMPORTANCE_BLOCK_SIZE,
-          y: y * IMPORTANCE_BLOCK_SIZE,
-          width: IMPORTANCE_BLOCK_SIZE,
-          height: IMPORTANCE_BLOCK_SIZE,
-        },
-        &mut plane_after_prediction_region,
+        tile,
+        &mut dst,
         tx_size,
         bit_depth,
         &[], // Not used by DC_PRED
@@ -98,17 +94,9 @@ pub(crate) fn estimate_intra_costs<T: Pixel>(
         cpu_feature_level,
       );
 
-      let plane_after_prediction_region =
-        plane_after_prediction.region(Area::Rect {
-          x: (x * IMPORTANCE_BLOCK_SIZE) as isize,
-          y: (y * IMPORTANCE_BLOCK_SIZE) as isize,
-          width: IMPORTANCE_BLOCK_SIZE,
-          height: IMPORTANCE_BLOCK_SIZE,
-        });
-
       let intra_cost = get_satd(
         &plane_org,
-        &plane_after_prediction_region,
+        &dst.as_const(),
         bsize.width(),
         bsize.height(),
         bit_depth,
