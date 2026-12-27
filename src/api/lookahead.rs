@@ -1,6 +1,6 @@
 use crate::api::internal::InterConfig;
 use crate::config::EncoderConfig;
-use crate::context::{BlockOffset, FrameBlocks, TileBlockOffset};
+use crate::context::{BlockOffset, TileBlockOffset};
 use crate::cpu_features::CpuFeatureLevel;
 use crate::dist::get_satd;
 use crate::encoder::{
@@ -271,14 +271,10 @@ pub(crate) fn estimate_inter_costs<T: Pixel>(
 pub(crate) fn compute_motion_vectors<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) {
-  let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
   fi.sequence
     .tiling
-    .tile_iter_mut(fs, &mut blocks)
+    .tile_state_iter_mut(fs)
     .collect::<Vec<_>>()
     .into_par_iter()
-    .for_each(|mut ctx| {
-      let ts = &mut ctx.ts;
-      estimate_tile_motion(fi, ts, inter_cfg);
-    });
+    .for_each(|mut ts| estimate_tile_motion(fi, &mut ts, inter_cfg));
 }

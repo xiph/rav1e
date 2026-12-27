@@ -207,17 +207,11 @@ impl TileBlocksMut<'_> {
   where
     F: Fn(&mut Block),
   {
-    let mut bw = bsize.width_mi();
-    let bh = bsize.height_mi();
-
-    if bo.0.x + bw >= self.cols {
-      bw = self.cols - bo.0.x;
-    }
-    for y in 0..bh {
-      if bo.0.y + y >= self.rows {
-        continue;
-      }
-      for block in self[bo.0.y + y][bo.0.x..bo.0.x + bw].iter_mut() {
+    let BlockOffset { x, y } = bo.0;
+    let right = (x + bsize.width_mi()).min(self.cols);
+    let bottom = (y + bsize.height_mi()).min(self.rows);
+    for row in y..bottom {
+      for block in &mut self[row][x..right] {
         f(block);
       }
     }

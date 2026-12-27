@@ -502,6 +502,7 @@ impl<T: Pixel> FrameState<T> {
     }
   }
 
+  #[cfg(feature = "bench")]
   pub fn apply_tile_state_mut<F, R>(&mut self, f: F) -> R
   where
     F: FnOnce(&mut TileStateMut<'_, T>) -> R,
@@ -520,6 +521,18 @@ impl<T: Pixel> FrameState<T> {
     );
 
     f(ts)
+  }
+
+  // Filters use a single tile spanning the padded reconstruction. They
+  // need neither per-block coding state nor a lock on motion statistics.
+  fn rec_tile_rect(&self) -> TileRect {
+    let PlaneConfig { width, height, .. } = self.rec.planes[0].cfg;
+    TileRect {
+      x: 0,
+      y: 0,
+      width: width.align_power_of_two(self.sb_size_log2),
+      height: height.align_power_of_two(self.sb_size_log2),
+    }
   }
 }
 
@@ -1970,11 +1983,18 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       fi.sequence.chroma_sampling,
     );
   }
-  cw.bc.blocks.set_block_size(tile_bo, bsize);
-  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode);
-  cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
-  cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
-  cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
+  // Update the covered 4x4 cells in one pass, retaining skip and segment data.
+  let n4_w = bsize.width_mi() as u8;
+  let n4_h = bsize.height_mi() as u8;
+  cw.bc.blocks.for_each(tile_bo, bsize, |block| {
+    block.bsize = bsize;
+    block.n4_w = n4_w;
+    block.n4_h = n4_h;
+    block.mode = luma_mode;
+    block.txsize = tx_size;
+    block.ref_frames = ref_frames;
+    block.mv = mvs;
+  });
 
   //write_q_deltas();
   if cw.bc.code_deltas
@@ -2184,18 +2204,14 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
 
   if fi.sequence.enable_intra_edge_filter {
-    for y in 0..bsize.height_mi() {
-      if tile_bo.0.y + y >= ts.mi_height {
-        continue;
-      }
-      for x in 0..bsize.width_mi() {
-        if tile_bo.0.x + x >= ts.mi_width {
-          continue;
-        }
-        let bi = &mut ts.coded_block_info[tile_bo.0.y + y][tile_bo.0.x + x];
-        bi.luma_mode = luma_mode;
-        bi.chroma_mode = chroma_mode;
-        bi.reference_types = ref_frames;
+    let BlockOffset { x, y } = tile_bo.0;
+    let right = (x + bsize.width_mi()).min(ts.mi_width);
+    let bottom = (y + bsize.height_mi()).min(ts.mi_height);
+    if x < right {
+      let info =
+        CodedBlockInfo { luma_mode, chroma_mode, reference_types: ref_frames };
+      for row in y..bottom {
+        ts.coded_block_info[row][x..right].fill(info);
       }
     }
   }
@@ -3244,8 +3260,9 @@ fn encode_tile_group<T: Pixel>(
 ) -> Vec<u8> {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
-  let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
   let ti = &fi.sequence.tiling;
+  let mut blocks =
+    FrameBlocks::for_tiles(fi.w_in_b, fi.h_in_b, ti.tile_count());
 
   let initial_cdf = get_initial_cdfcontext(fi);
   // dynamic allocation: once per frame
@@ -3253,6 +3270,7 @@ fn encode_tile_group<T: Pixel>(
 
   let (raw_tiles, stats): (Vec<_>, Vec<_>) = ti
     .tile_iter_mut(fs, &mut blocks)
+    .defer_scratch()
     .zip(cdfs.iter_mut())
     .collect::<Vec<_>>()
     .into_par_iter()
@@ -3265,64 +3283,45 @@ fn encode_tile_group<T: Pixel>(
     fs.enc_stats += &tile_stats;
   }
 
-  /* Frame deblocking operates over a single large tile wrapping the
-   * frame rather than the frame itself so that deblocking is
-   * available inside RDO when needed */
-  /* TODO: Don't apply if lossless */
-  let levels = fs.apply_tile_state_mut(|ts| {
-    let rec = &mut ts.rec;
-    deblock_filter_optimize(
-      fi,
-      &rec.as_const(),
-      &ts.input.as_tile(),
-      &blocks.as_tile_blocks(),
-      fi.width,
-      fi.height,
-    )
-  });
+  // Keep the padded tile extent used by the block filters.
+  let blocks = blocks.as_tile_blocks();
+  let rect = fs.rec_tile_rect();
+  let rec = Arc::make_mut(&mut fs.rec);
+  let input = fs.input.as_tile();
+  let levels = deblock_filter_optimize(
+    fi,
+    &Tile::new(rec, rect),
+    &input,
+    &blocks,
+    fi.width,
+    fi.height,
+  );
   fs.deblock.levels = levels;
 
-  if fs.deblock.levels[0] != 0 || fs.deblock.levels[1] != 0 {
-    fs.apply_tile_state_mut(|ts| {
-      let rec = &mut ts.rec;
-      deblock_filter_frame(
-        ts.deblock,
-        rec,
-        &blocks.as_tile_blocks(),
-        fi.width,
-        fi.height,
-        fi.sequence.bit_depth,
-        planes,
-      );
-    });
+  if levels[0] != 0 || levels[1] != 0 {
+    deblock_filter_frame(
+      &fs.deblock,
+      &mut TileMut::new(rec, rect),
+      &blocks,
+      fi.width,
+      fi.height,
+      fi.sequence.bit_depth,
+      planes,
+    );
   }
 
-  if fi.sequence.enable_restoration {
-    // Until the loop filters are better pipelined, we'll need to keep
-    // around a copy of both the deblocked and cdeffed frame.
-    let deblocked_frame = (*fs.rec).clone();
-
-    /* TODO: Don't apply if lossless */
+  if fi.sequence.enable_restoration || fi.sequence.enable_cdef {
+    let deblocked_frame = rec.clone();
     if fi.sequence.enable_cdef {
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
-      });
+      cdef_filter_tile(
+        fi,
+        &deblocked_frame,
+        &blocks,
+        &mut TileMut::new(rec, rect),
+      );
     }
-    /* TODO: Don't apply if lossless */
-    fs.restoration.lrf_filter_frame(
-      Arc::get_mut(&mut fs.rec).unwrap(),
-      &deblocked_frame,
-      fi,
-    );
-  } else {
-    /* TODO: Don't apply if lossless */
-    if fi.sequence.enable_cdef {
-      let deblocked_frame = (*fs.rec).clone();
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
-      });
+    if fi.sequence.enable_restoration {
+      fs.restoration.lrf_filter_frame(rec, &deblocked_frame, fi);
     }
   }
 
@@ -3475,6 +3474,7 @@ fn encode_tile<'a, T: Pixel>(
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
   inter_cfg: &InterConfig,
 ) -> (Vec<u8>, EncoderStats) {
+  ts.prepare_for_encoding(fi.sequence.enable_restoration);
   let mut enc_stats = EncoderStats::default();
   let mut w = WriterEncoder::new();
   let planes =

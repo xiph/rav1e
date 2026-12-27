@@ -636,6 +636,19 @@ impl FrameBlocks {
     }
   }
 
+  // Keep one contiguous grid for cross-tile filters. For large tiled
+  // pictures, initialize it on the same worker pool that encodes the tiles.
+  pub(crate) fn for_tiles(cols: usize, rows: usize, tiles: usize) -> Self {
+    use rayon::iter::*;
+    let len = cols * rows;
+    if tiles == 1 || len < 256 * 128 {
+      return Self::new(cols, rows);
+    }
+    let blocks: Vec<_> =
+      (0..len).into_par_iter().map(|_| Block::default()).collect();
+    Self { blocks: blocks.into_boxed_slice(), cols, rows }
+  }
+
   #[inline(always)]
   pub fn as_tile_blocks(&self) -> TileBlocks<'_> {
     TileBlocks::new(self, 0, 0, self.cols, self.rows)
