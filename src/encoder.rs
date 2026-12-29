@@ -1376,6 +1376,10 @@ fn diff<T: Pixel>(
     return;
   }
 
+  #[cfg(wasm_simd)]
+  if crate::asm::wasm::encoder::diff(dst, src1, src2) {
+    return;
+  }
   for ((l, s1), s2) in
     dst.chunks_exact_mut(width).zip(src1.rows_iter()).zip(src2.rows_iter())
   {
@@ -1520,6 +1524,10 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
   let residual = &mut residual.data[..tx_size.area()];
   let coeffs = &mut coeffs.data[..tx_size.area()];
+  #[cfg(wasm_simd)]
+  let qcoeffs =
+    crate::asm::wasm::encoder::zero_coeffs(&mut qcoeffs.data[..coded_tx_area]);
+  #[cfg(not(wasm_simd))]
   let qcoeffs = init_slice_repeat_mut(
     &mut qcoeffs.data[..coded_tx_area],
     T::Coeff::cast_from(0),
@@ -1627,6 +1635,10 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       // over coeffs and rcoeffs for the first 32 rows/cols. For the
       // coefficients above 32 rows/cols, we iterate over the rest of coeffs
       // with the assumption that rcoeff coefficients are zero.
+      #[cfg(wasm_simd)]
+      let mut raw_tx_dist =
+        crate::asm::wasm::encoder::raw_tx_dist(coeffs, rcoeffs);
+      #[cfg(not(wasm_simd))]
       let mut raw_tx_dist = coeffs
         .iter()
         .zip(rcoeffs.iter())
