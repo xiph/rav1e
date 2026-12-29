@@ -144,23 +144,17 @@ pub trait UncompressedHeader {
   fn write_sequence_metadata_obu(
     &mut self, obu_meta_type: ObuMetaType, seq: &Sequence,
   ) -> io::Result<()>;
-  fn write_sequence_header_obu<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
+  fn write_sequence_header_obu(&mut self, seq: &Sequence) -> io::Result<()>;
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
     inter_cfg: &InterConfig,
   ) -> io::Result<()>;
-  fn write_sequence_header<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
+  fn write_sequence_header(&mut self, seq: &Sequence) -> io::Result<()>;
   fn write_color_config(&mut self, seq: &Sequence) -> io::Result<()>;
   fn write_t35_metadata_obu(&mut self, t35: &T35) -> io::Result<()>;
   // End of OBU Headers
 
-  fn write_max_frame_size<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
+  fn write_max_frame_size(&mut self, seq: &Sequence) -> io::Result<()>;
   fn write_frame_size<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()>;
@@ -275,31 +269,27 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     Ok(())
   }
 
-  fn write_sequence_header_obu<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()> {
-    assert!(
-      !fi.sequence.reduced_still_picture_hdr || fi.sequence.still_picture
-    );
+  fn write_sequence_header_obu(&mut self, seq: &Sequence) -> io::Result<()> {
+    assert!(!seq.reduced_still_picture_hdr || seq.still_picture);
 
-    self.write::<3, u8>(fi.sequence.profile)?; // profile
-    self.write_bit(fi.sequence.still_picture)?; // still_picture
-    self.write_bit(fi.sequence.reduced_still_picture_hdr)?; // reduced_still_picture_header
+    self.write::<3, u8>(seq.profile)?; // profile
+    self.write_bit(seq.still_picture)?; // still_picture
+    self.write_bit(seq.reduced_still_picture_hdr)?; // reduced_still_picture_header
 
-    assert!(fi.sequence.level_idx[0] <= 31);
-    if fi.sequence.reduced_still_picture_hdr {
-      assert!(!fi.sequence.timing_info_present);
-      assert!(!fi.sequence.decoder_model_info_present_flag);
-      assert_eq!(fi.sequence.operating_points_cnt_minus_1, 0);
-      assert_eq!(fi.sequence.operating_point_idc[0], 0);
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      assert_eq!(fi.sequence.tier[0], 0);
+    assert!(seq.level_idx[0] <= 31);
+    if seq.reduced_still_picture_hdr {
+      assert!(!seq.timing_info_present);
+      assert!(!seq.decoder_model_info_present_flag);
+      assert_eq!(seq.operating_points_cnt_minus_1, 0);
+      assert_eq!(seq.operating_point_idc[0], 0);
+      self.write::<5, u8>(seq.level_idx[0])?; // level
+      assert_eq!(seq.tier[0], 0);
     } else {
-      self.write_bit(fi.sequence.timing_info_present)?; // timing info present
+      self.write_bit(seq.timing_info_present)?; // timing info present
 
-      if fi.sequence.timing_info_present {
-        self.write::<32, u64>(fi.sequence.time_base.num)?;
-        self.write::<32, u64>(fi.sequence.time_base.den)?;
+      if seq.timing_info_present {
+        self.write::<32, u64>(seq.time_base.num)?;
+        self.write::<32, u64>(seq.time_base.den)?;
 
         self.write_bit(true)?; // equal picture interval
         self.write_bit(true)?; // zero interval
@@ -309,27 +299,23 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       self.write_bit(false)?; // initial display delay present flag
       self.write::<5, u8>(0)?; // one operating point
       self.write::<12, u16>(0)?; // idc
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      if fi.sequence.level_idx[0] > 7 {
+      self.write::<5, u8>(seq.level_idx[0])?; // level
+      if seq.level_idx[0] > 7 {
         self.write::<1, u8>(0)?; // tier
       }
     }
 
-    self.write_sequence_header(fi)?;
+    self.write_sequence_header(seq)?;
 
-    self.write_color_config(&fi.sequence)?;
+    self.write_color_config(seq)?;
 
-    self.write_bit(fi.sequence.film_grain_params_present)?;
+    self.write_bit(seq.film_grain_params_present)?;
 
     Ok(())
   }
 
-  fn write_sequence_header<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()> {
-    self.write_max_frame_size(fi)?;
-
-    let seq = &fi.sequence;
+  fn write_sequence_header(&mut self, seq: &Sequence) -> io::Result<()> {
+    self.write_max_frame_size(seq)?;
 
     if seq.reduced_still_picture_hdr {
       assert!(!seq.frame_id_numbers_present_flag);
@@ -944,15 +930,11 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   }
   // End of OBU Headers
 
-  fn write_max_frame_size<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()> {
-    // width_bits and height_bits will have to be moved to the sequence header OBU
-    // when we add support for it.
-    let width = fi.width - 1;
-    let height = fi.height - 1;
-    let width_bits = log_in_base_2(width as u32) as u32 + 1;
-    let height_bits = log_in_base_2(height as u32) as u32 + 1;
+  fn write_max_frame_size(&mut self, seq: &Sequence) -> io::Result<()> {
+    let width = seq.max_frame_width - 1;
+    let height = seq.max_frame_height - 1;
+    let width_bits = log_in_base_2(width) as u32 + 1;
+    let height_bits = log_in_base_2(height) as u32 + 1;
     assert!(width_bits <= 16);
     assert!(height_bits <= 16);
     self.write::<4, u32>(width_bits - 1)?;

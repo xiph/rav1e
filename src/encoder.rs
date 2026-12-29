@@ -1303,36 +1303,28 @@ pub fn write_temporal_delimiter(packet: &mut dyn io::Write) -> io::Result<()> {
   Ok(())
 }
 
+pub(crate) fn write_sequence_obu(
+  packet: &mut dyn io::Write, seq: &Sequence, obu_extension: u32,
+) -> io::Result<()> {
+  let mut payload = Vec::new();
+  {
+    let mut bw = BitWriter::endian(&mut payload, BigEndian);
+    bw.write_sequence_header_obu(seq)?;
+    bw.write_bit(true)?; // trailing bit
+    bw.byte_align()?;
+  }
+
+  let mut bw = BitWriter::endian(packet, BigEndian);
+  bw.write_obu_header(ObuType::OBU_SEQUENCE_HEADER, obu_extension)?;
+  bw.write_uleb128(payload.len() as u64)?;
+  bw.write_bytes(&payload)
+}
+
 fn write_key_frame_obus<T: Pixel>(
   packet: &mut dyn io::Write, fi: &FrameInvariants<T>, obu_extension: u32,
 ) -> io::Result<()> {
+  write_sequence_obu(packet, &fi.sequence, obu_extension)?;
   let mut buf1 = Vec::new();
-  let mut buf2 = Vec::new();
-  {
-    let mut bw2 = BitWriter::endian(&mut buf2, BigEndian);
-    bw2.write_sequence_header_obu(fi)?;
-    bw2.write_bit(true)?; // trailing bit
-    bw2.byte_align()?;
-  }
-
-  {
-    let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
-    bw1.write_obu_header(ObuType::OBU_SEQUENCE_HEADER, obu_extension)?;
-  }
-  packet.write_all(&buf1).unwrap();
-  buf1.clear();
-
-  {
-    let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
-    bw1.write_uleb128(buf2.len() as u64)?;
-  }
-
-  packet.write_all(&buf1).unwrap();
-  buf1.clear();
-
-  packet.write_all(&buf2).unwrap();
-  buf2.clear();
-
   if fi.sequence.content_light.is_some() {
     let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
     bw1.write_sequence_metadata_obu(

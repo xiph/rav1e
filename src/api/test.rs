@@ -2379,3 +2379,38 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[test]
+fn sequence_header_obu_matches_key_frame() {
+  fn check<T: Pixel>(bit_depth: usize, still_picture: bool) {
+    let mut enc = EncoderConfig::with_speed_preset(10);
+    enc.width = 80;
+    enc.height = 64;
+    enc.bit_depth = bit_depth;
+    enc.still_picture = still_picture;
+    enc.content_light = Some(ContentLight {
+      max_content_light_level: 1000,
+      max_frame_average_light_level: 400,
+    });
+    let mut ctx = Config::new()
+      .with_encoder_config(enc)
+      .with_threads(1)
+      .new_context::<T>()
+      .unwrap();
+    let header = ctx.sequence_header_obu();
+    assert_eq!(header[0], 0x0a); // sequence header with a size field
+    assert_eq!(header.len(), 2 + header[1] as usize);
+    assert_eq!(ctx.container_sequence_header().len(), 4);
+    ctx.send_frame(ctx.new_frame()).unwrap();
+    ctx.flush();
+    let packet = ctx.receive_packet().unwrap();
+    let data =
+      packet.data.strip_prefix(&crate::encoder::TEMPORAL_DELIMITER).unwrap();
+    assert!(data.starts_with(&header));
+    assert_eq!(data[header.len()] >> 3, 5); // metadata follows the sequence header
+    assert_eq!(ctx.sequence_header_obu(), header);
+  }
+  check::<u8>(8, false);
+  check::<u16>(10, false);
+  check::<u16>(12, true);
+}
