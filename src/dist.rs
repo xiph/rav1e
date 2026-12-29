@@ -12,6 +12,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::dist::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::dist::*;
+  } else if #[cfg(wasm_simd)] {
+    pub use crate::asm::wasm::dist::*;
   } else {
     pub use self::rust::*;
   }
@@ -283,11 +285,11 @@ pub(crate) mod rust {
   }
 
   /// Number of bits of precision used in `AREA_DIVISORS`
-  const AREA_DIVISOR_BITS: u8 = 14;
+  pub(crate) const AREA_DIVISOR_BITS: u8 = 14;
 
   /// Lookup table for 2^`AREA_DIVISOR_BITS` / (1 + x)
   #[rustfmt::skip]
-  const AREA_DIVISORS: [u16; 64] = [
+  pub(crate) const AREA_DIVISORS: [u16; 64] = [
     16384, 8192, 5461, 4096, 3277, 2731, 2341, 2048, 1820, 1638, 1489, 1365,
      1260, 1170, 1092, 1024,  964,  910,  862,  819,  780,  745,  712,  683,
       655,  630,  607,  585,  565,  546,  529,  512,  496,  482,  468,  455,
