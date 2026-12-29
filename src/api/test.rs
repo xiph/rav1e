@@ -2379,3 +2379,42 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[interpolate_test(bottomup, 1, 128, 128)]
+#[interpolate_test(bottomup_straddle, 1, 80, 72)]
+#[interpolate_test(topdown, 6, 128, 128)]
+#[interpolate_test(topdown_straddle, 6, 80, 72)]
+fn encoder_stats_cover_frame_once(speed: u8, w: usize, h: usize) {
+  let mut enc = EncoderConfig::with_speed_preset(speed);
+  enc.width = w;
+  enc.height = h;
+  enc.low_latency = true;
+  let cfg = Config::new().with_encoder_config(enc).with_threads(1);
+  let mut ctx: Context<u8> = cfg.new_context().unwrap();
+
+  // Flat on the left and detailed on the right, to get various block sizes
+  for i in 0..2 {
+    let mut input = ctx.new_frame();
+    for plane in input.planes.iter_mut() {
+      let width = plane.cfg.width;
+      for (y, row) in plane.rows_iter_mut().enumerate() {
+        for (x, pixel) in row.iter_mut().take(width).enumerate() {
+          let detail = (x * x * 7 + y * y * 13 + x * y * 5 + i * 11) % 256;
+          *pixel = if x < width / 2 { 128 } else { detail as u8 };
+        }
+      }
+    }
+    ctx.send_frame(input).unwrap();
+  }
+  ctx.flush();
+
+  for _ in 0..2 {
+    let stats = ctx.receive_packet().unwrap().enc_stats;
+    let area = w * h;
+    assert_eq!(stats.block_size_counts.iter().sum::<usize>(), area);
+    assert_eq!(stats.tx_type_counts.iter().sum::<usize>(), area);
+    assert_eq!(stats.luma_pred_mode_counts.iter().sum::<usize>(), area);
+    assert_eq!(stats.chroma_pred_mode_counts.iter().sum::<usize>(), area);
+    assert!(stats.skip_block_count <= area);
+  }
+}
