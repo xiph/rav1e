@@ -811,6 +811,23 @@ const fn dmv_in_range(mv: MotionVector, ref_mv: MotionVector) -> bool {
     && diff_col <= MV_UPP
 }
 
+/// Check only the components signaled as new motion vectors.
+#[inline]
+pub(crate) fn mv_diffs_in_range(
+  mode: PredictionMode, mvs: [MotionVector; 2], mv_stack: &[CandidateMV],
+) -> bool {
+  use PredictionMode::*;
+  let [first, second] = mv_stack
+    .first()
+    .map_or([MotionVector::default(); 2], |mv| [mv.this_mv, mv.comp_mv]);
+  match mode {
+    NEWMV | NEW_NEARESTMV => dmv_in_range(mvs[0], first),
+    NEAREST_NEWMV => dmv_in_range(mvs[1], second),
+    NEW_NEWMV => dmv_in_range(mvs[0], first) && dmv_in_range(mvs[1], second),
+    _ => true,
+  }
+}
+
 #[inline]
 #[profiling::function]
 fn luma_chroma_mode_rdo<T: Pixel>(
@@ -828,27 +845,8 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  if !luma_mode_is_intra {
-    let ref_mvs = if mv_stack.is_empty() {
-      [MotionVector::default(); 2]
-    } else {
-      [mv_stack[0].this_mv, mv_stack[0].comp_mv]
-    };
-
-    if (luma_mode == PredictionMode::NEWMV
-      || luma_mode == PredictionMode::NEW_NEWMV
-      || luma_mode == PredictionMode::NEW_NEARESTMV)
-      && !dmv_in_range(mvs[0], ref_mvs[0])
-    {
-      return;
-    }
-
-    if (luma_mode == PredictionMode::NEW_NEWMV
-      || luma_mode == PredictionMode::NEAREST_NEWMV)
-      && !dmv_in_range(mvs[1], ref_mvs[1])
-    {
-      return;
-    }
+  if !luma_mode_is_intra && !mv_diffs_in_range(luma_mode, mvs, mv_stack) {
+    return;
   }
 
   // Find the best chroma prediction mode for the current luma prediction mode

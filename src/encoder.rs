@@ -2992,7 +2992,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   }
 
   match partition {
-    PartitionType::PARTITION_NONE => {
+    PartitionType::PARTITION_NONE => 'encode: {
       let rdo_decision;
       let part_decision =
         if let Some(part_mode) = rdo_output.part_modes.first() {
@@ -3108,6 +3108,35 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
             };
           }
           mode_chroma = mode_luma;
+        }
+
+        // A neighboring partition may have split since the cached decision.
+        // The new predictor can make a previously valid difference too large
+        // to signal. Search this block again with the current neighbors.
+        if !mv_diffs_in_range(mode_luma, mvs, &mv_stack) {
+          let fresh = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, inter_cfg);
+          if !fresh.pred_mode_luma.is_intra() {
+            save_block_motion(
+              ts,
+              bsize,
+              tile_bo,
+              fresh.ref_frames[0].to_index(),
+              fresh.mvs[0],
+            );
+          }
+          encode_block_with_modes(
+            fi,
+            ts,
+            cw,
+            w_pre_cdef,
+            w_post_cdef,
+            bsize,
+            tile_bo,
+            &fresh,
+            rdo_type,
+            Some(enc_stats),
+          );
+          break 'encode;
         }
 
         save_block_motion(
@@ -3902,5 +3931,81 @@ mod test {
       RAV1E_PARTITION_TYPES[RAV1E_PARTITION_TYPES.len() - 1],
       PartitionType::PARTITION_SPLIT
     );
+  }
+
+  #[test]
+  fn topdown_rechecks_cached_motion_after_neighbor_changes() {
+    let mut config = EncoderConfig::with_speed_preset(6);
+    config.width = 2304;
+    config.height = 64;
+    config.low_latency = true;
+    let inter_cfg = InterConfig::new(&config);
+    let seq = Arc::new(Sequence::new(&config));
+    let mut key = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      seq,
+      0,
+      Box::default(),
+    );
+    let key_state = FrameState::new(&key);
+    update_rec_buffer(0, &mut key, &key_state);
+    let fi = FrameInvariants::new_inter_frame(
+      &key,
+      &inter_cfg,
+      0,
+      1,
+      2,
+      false,
+      Box::default(),
+    )
+    .unwrap();
+    let mut fs = FrameState::new(&fi);
+    let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
+    let mut blocks = blocks.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(fi.base_q_idx);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+
+    // Both displacements fit in the frame, but the difference between the
+    // cached vector and the new left predictor exceeds the AV1 limit.
+    let bsize = BlockSize::BLOCK_8X8;
+    let bo = TileBlockOffset(BlockOffset { x: 288, y: 0 });
+    let left = TileBlockOffset(BlockOffset { x: 286, y: 0 });
+    let refs = [LAST_FRAME, NONE_FRAME];
+    let mv = |col| [MotionVector { row: 0, col }, MotionVector::default()];
+    cw.bc.blocks.set_block_size(left, bsize);
+    cw.bc.blocks.set_mode(left, bsize, PredictionMode::NEWMV);
+    cw.bc.blocks.set_ref_frames(left, bsize, refs);
+    cw.bc.blocks.set_motion_vectors(left, bsize, mv(-8704));
+
+    let mode = PartitionParameters {
+      bo,
+      bsize,
+      ref_frames: refs,
+      mvs: mv(8704),
+      skip: true,
+      pred_mode_luma: PredictionMode::NEARESTMV,
+      pred_mode_chroma: PredictionMode::NEARESTMV,
+      ..Default::default()
+    };
+    let cached = PartitionGroupParameters {
+      part_type: PARTITION_NONE,
+      rd_cost: 0.0,
+      part_modes: [mode][..].try_into().unwrap(),
+    };
+    fs.apply_tile_state_mut(|ts| {
+      encode_partition_topdown(
+        &fi,
+        ts,
+        &mut cw,
+        &mut WriterCounter::new(),
+        &mut WriterCounter::new(),
+        bsize,
+        bo,
+        &Some(cached),
+        &inter_cfg,
+        &mut EncoderStats::default(),
+      );
+    });
+    assert_ne!(cw.bc.blocks[bo].mv[0], mv(8704)[0]);
   }
 }
