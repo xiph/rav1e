@@ -1398,6 +1398,29 @@ fn get_qidx<T: Pixel>(
   qidx
 }
 
+/// Sum of squared differences between the original and the reconstructed
+/// transform coefficients.
+///
+/// `rcoeffs` above 32 rows/cols aren't held in the array, because they are
+/// always 0. The first 32x32 is stored first in `coeffs` so we can iterate
+/// over `coeffs` and `rcoeffs` for the first 32 rows/cols. For the
+/// coefficients above 32 rows/cols, we iterate over the rest of `coeffs` with
+/// the assumption that `rcoeffs` coefficients are zero.
+fn raw_tx_distortion<T: Coefficient>(coeffs: &[T], rcoeffs: &[T]) -> u64 {
+  // The square of a difference doesn't always fit in 32 bits
+  let square = |c: i32| (c as i64 * c as i64) as u64;
+
+  coeffs
+    .iter()
+    .zip(rcoeffs.iter())
+    .map(|(&a, &b)| square(i32::cast_from(a) - i32::cast_from(b)))
+    .sum::<u64>()
+    + coeffs[rcoeffs.len()..]
+      .iter()
+      .map(|&a| square(i32::cast_from(a)))
+      .sum::<u64>()
+}
+
 /// For a transform block,
 /// predict, transform, quantize, write coefficients to a bitstream,
 /// dequantize, inverse-transform.
@@ -1622,26 +1645,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   let tx_dist =
     if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
       // Store tx-domain distortion of this block
-      // rcoeffs above 32 rows/cols aren't held in the array, because they are
-      // always 0. The first 32x32 is stored first in coeffs so we can iterate
-      // over coeffs and rcoeffs for the first 32 rows/cols. For the
-      // coefficients above 32 rows/cols, we iterate over the rest of coeffs
-      // with the assumption that rcoeff coefficients are zero.
-      let mut raw_tx_dist = coeffs
-        .iter()
-        .zip(rcoeffs.iter())
-        .map(|(&a, &b)| {
-          let c = i32::cast_from(a) - i32::cast_from(b);
-          (c * c) as u64
-        })
-        .sum::<u64>()
-        + coeffs[rcoeffs.len()..]
-          .iter()
-          .map(|&a| {
-            let c = i32::cast_from(a);
-            (c * c) as u64
-          })
-          .sum::<u64>();
+      let mut raw_tx_dist = raw_tx_distortion(coeffs, rcoeffs);
 
       let tx_dist_scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
       let tx_dist_scale_rounding_offset = 1 << (tx_dist_scale_bits - 1);
@@ -3902,5 +3906,21 @@ mod test {
       RAV1E_PARTITION_TYPES[RAV1E_PARTITION_TYPES.len() - 1],
       PartitionType::PARTITION_SPLIT
     );
+  }
+
+  #[test]
+  fn raw_tx_distortion_does_not_overflow() {
+    // i16 coefficients, including one without a reconstructed counterpart
+    let coeffs = [i16::MAX, i16::MIN, 3, i16::MIN];
+    let rcoeffs = [i16::MIN, i16::MAX, 1];
+    assert_eq!(
+      raw_tx_distortion(&coeffs, &rcoeffs),
+      2 * 65535 * 65535 + 4 + 32768 * 32768
+    );
+
+    // i32 coefficients, used for high bit depth
+    let coeffs = [1 << 19, 0, -(1 << 19)];
+    let rcoeffs = [-(1 << 19), 0];
+    assert_eq!(raw_tx_distortion(&coeffs, &rcoeffs), (1 << 40) + (1 << 38));
   }
 }
