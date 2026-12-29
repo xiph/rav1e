@@ -37,6 +37,11 @@
 #![allow(missing_abi)]
 #![allow(unused_unsafe)]
 
+#[cfg(all(feature = "channel-api", not(feature = "unstable")))]
+compile_error!(
+  "The `channel-api` feature is unstable: enable the `unstable` feature as well"
+);
+
 #[cfg(test)]
 #[macro_use]
 extern crate pretty_assertions;
