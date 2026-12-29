@@ -1239,6 +1239,30 @@ pub unsafe extern fn rav1e_packet_unref(pkt: *mut Packet) {
   }
 }
 
+/// Return the AV1 sequence header OBU with its size field, before encoding.
+///
+/// This excludes the temporal delimiter and metadata OBUs. For the container
+/// configuration record, use `rav1e_container_sequence_header()`.
+/// Use `rav1e_data_unref()` to free the returned buffer.
+///
+/// # Safety
+///
+/// `ctx` must point to a valid encoder context for the duration of this call.
+/// The caller must ensure that the context is not modified concurrently.
+#[no_mangle]
+pub unsafe extern fn rav1e_sequence_header_obu(
+  ctx: *const Context,
+) -> *mut Data {
+  let buf = match &(*ctx).ctx {
+    EncContext::U8(ctx) => ctx.sequence_header_obu(),
+    EncContext::U16(ctx) => ctx.sequence_header_obu(),
+  };
+  Box::into_raw(Box::new(Data {
+    len: buf.len(),
+    data: Box::into_raw(buf.into_boxed_slice()) as *mut u8,
+  }))
+}
+
 /// Produce a sequence header matching the current encoding context
 ///
 /// Its format is compatible with the AV1 Matroska and ISOBMFF specification.
@@ -1357,6 +1381,21 @@ mod test {
   use super::*;
 
   use std::ffi::CString;
+
+  #[test]
+  fn sequence_header_obu() {
+    unsafe {
+      let config = rav1e_config_default();
+      let ctx = rav1e_context_new(config);
+      assert!(!ctx.is_null());
+      let header = rav1e_sequence_header_obu(ctx);
+      rav1e_context_unref(ctx);
+      rav1e_config_unref(config);
+      assert!((*header).len > 2);
+      assert_eq!(*(*header).data, 0x0a);
+      rav1e_data_unref(header);
+    }
+  }
 
   #[test]
   fn forward_opaque() {

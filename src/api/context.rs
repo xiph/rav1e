@@ -324,6 +324,22 @@ impl<T: Pixel> Context<T> {
     self.send_frame(None).unwrap();
   }
 
+  /// Returns a complete AV1 sequence header OBU, including its size field.
+  ///
+  /// A muxer can request this before sending the first frame. The bytes
+  /// match the sequence header in a key frame and exclude metadata OBUs
+  /// and the temporal delimiter. For the container configuration record
+  /// instead, see [`Self::container_sequence_header`].
+  ///
+  /// # Panics
+  ///
+  /// Panics if writing the sequence header to memory fails.
+  pub fn sequence_header_obu(&self) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_sequence_obu(&mut buf, &self.inner.seq, 0).unwrap();
+    buf
+  }
+
   /// Produces a sequence header matching the current encoding context.
   ///
   /// Its format is compatible with the AV1 Matroska and ISOBMFF specification.

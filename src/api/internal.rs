@@ -247,7 +247,7 @@ pub(crate) struct ContextInner<T: Pixel> {
   pub(crate) gop_input_frameno_start: BTreeMap<u64, u64>,
   keyframe_detector: SceneChangeDetector<T>,
   pub(crate) config: Arc<EncoderConfig>,
-  seq: Arc<Sequence>,
+  pub(super) seq: Arc<Sequence>,
   pub(crate) rc_state: RCState,
   maybe_prev_log_base_q: Option<i64>,
   /// The next `input_frameno` to be processed by lookahead.
