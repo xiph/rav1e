@@ -11,4 +11,5 @@ pub mod cdef;
 pub mod dist;
 pub mod encoder;
 pub mod predict;
+pub mod quantize;
 pub mod transform;
