@@ -1071,3 +1071,50 @@ fn film_grain_table_chroma(decoder: &str) {
     }]),
   );
 }
+
+// Use the same five frames of natural footage as the CLI tests. Random
+// planes rarely exercise the directional structure found in this clip.
+#[cfg(all(test, feature = "binaries"))]
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn real_video(decoder: &str) {
+  let file = std::fs::File::open(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/small_input.y4m"
+  ))
+  .unwrap();
+  let mut input = y4m::decode(file).unwrap();
+  let (w, h) = (input.get_width(), input.get_height());
+  let cs = ChromaSampling::Cs420;
+  let mut ctx = setup_encoder::<u8>(
+    w, h, 6, 100, 8, cs, 15, 15, 0, false, false, 0, 0, 0, false, None,
+  );
+  let mut dec = get_decoder::<u8>(decoder, w, h);
+  for _ in 0..5 {
+    let src = input.read_frame().unwrap();
+    let mut frame = ctx.new_frame();
+    frame.planes[0].copy_from_raw_u8(src.get_y_plane(), w, 1);
+    frame.planes[1].copy_from_raw_u8(src.get_u_plane(), w / 2, 1);
+    frame.planes[2].copy_from_raw_u8(src.get_v_plane(), w / 2, 1);
+    ctx.send_frame(frame).unwrap();
+  }
+  ctx.flush();
+
+  let mut rec = VecDeque::new();
+  let mut packets = 0;
+  loop {
+    match ctx.receive_packet() {
+      Ok(pkt) => {
+        rec.push_back((*pkt.rec.unwrap()).clone());
+        let result = dec.decode_packet(&pkt.data, &mut rec, w, h, cs, 8, true);
+        assert!(matches!(result, DecodeResult::Done));
+        packets += 1;
+      }
+      Err(EncoderStatus::Encoded) => continue,
+      Err(EncoderStatus::LimitReached) => break,
+      Err(e) => panic!("Unexpected encoder status: {e:?}"),
+    }
+  }
+  assert_eq!(packets, 5);
+  assert!(rec.is_empty());
+}
