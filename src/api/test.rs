@@ -2379,3 +2379,35 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[test]
+fn rate_control_flat_all_intra() {
+  // Even the smallest quantizer uses only a fraction of this bitrate, which
+  // must not push the rate control's target quantizer further and further down
+  let mut ctx = setup_encoder::<u8>(
+    64,
+    80,
+    10,
+    100,
+    8,
+    ChromaSampling::Cs420,
+    1,
+    1,
+    100_000_000,
+    false,
+    0,
+    true,
+    1,
+    None,
+  );
+
+  let limit = 20;
+  send_frames(&mut ctx, limit, 0);
+  ctx.flush();
+
+  for i in 0..limit {
+    ctx.inner.encode_packet(i).unwrap();
+    let frame_data = ctx.inner.frame_data.get(&i).unwrap().as_ref().unwrap();
+    assert_eq!(1, frame_data.fi.base_q_idx, "frame {i}");
+  }
+}

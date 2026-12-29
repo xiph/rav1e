@@ -1025,12 +1025,14 @@ impl RCState {
         log_base_q = cmp::min(log_base_q, max_log_base_q);
         log_q = cmp::min(log_q, max_log_q);
       }
-      if self.ac_qi_min > 0 {
-        let (min_log_base_q, min_log_q) =
-          Self::calc_flat_quantizer(self.ac_qi_min, ctx.config.bit_depth, fti);
-        log_base_q = cmp::max(log_base_q, min_log_base_q);
-        log_q = cmp::max(log_q, min_log_q);
-      }
+      // Apply the lower bound even if no minimum was requested.
+      // log_q is used to estimate the scale once the frame is coded, so if it
+      //  goes below the smallest quantizer we can use, the scale is too small
+      //  as well, which lowers log_q even further on the next frame.
+      let (min_log_base_q, min_log_q) =
+        Self::calc_flat_quantizer(self.ac_qi_min, ctx.config.bit_depth, fti);
+      log_base_q = cmp::max(log_base_q, min_log_base_q);
+      log_q = cmp::max(log_q, min_log_q);
       QuantizerParameters::new_from_log_q(
         log_base_q,
         log_q,
