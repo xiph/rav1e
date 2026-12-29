@@ -597,11 +597,11 @@ impl IntraEdgeFilterParameters {
 }
 
 // Weights are quadratic from '1' to '1 / block_size', scaled by 2^sm_weight_log2_scale.
-const sm_weight_log2_scale: u8 = 8;
+pub(crate) const sm_weight_log2_scale: u8 = 8;
 
 // Smooth predictor weights
 #[rustfmt::skip]
-static sm_weight_arrays: [u8; 2 * MAX_TX_SIZE] = [
+pub(crate) static sm_weight_arrays: [u8; 2 * MAX_TX_SIZE] = [
     // Unused, because we always offset by bs, which is at least 2.
     0, 0,
     // bs = 2
@@ -718,6 +718,23 @@ pub(crate) mod rust {
     let left_slice = &left[left.len().saturating_sub(height)..];
     let left_and_left_below_slice =
       &left[left.len().saturating_sub(width + height)..];
+
+    #[cfg(wasm_simd)]
+    if crate::asm::wasm::predict::dispatch_predict_intra(
+      mode,
+      variant,
+      dst,
+      width,
+      height,
+      angle,
+      ac,
+      above_slice,
+      left_slice,
+      top_left,
+      bit_depth,
+    ) {
+      return;
+    }
 
     match mode {
       PredictionMode::DC_PRED => {
@@ -1021,6 +1038,20 @@ pub(crate) mod rust {
     ac: &mut [MaybeUninit<i16>], luma: &PlaneRegion<'_, T>,
     plane_bsize: BlockSize, w_pad: usize, h_pad: usize, _cpu: CpuFeatureLevel,
   ) {
+    #[cfg(wasm_simd)]
+    if XDEC == 0
+      && YDEC == 0
+      && crate::asm::wasm::predict::pred_cfl_ac(
+        ac,
+        luma,
+        plane_bsize.width(),
+        plane_bsize.height(),
+        w_pad,
+        h_pad,
+      )
+    {
+      return;
+    }
     let max_luma_w = (plane_bsize.width() - w_pad * 4) << XDEC;
     let max_luma_h = (plane_bsize.height() - h_pad * 4) << YDEC;
     let max_luma_x: usize = max_luma_w.max(8) - (1 << XDEC);
@@ -1067,6 +1098,12 @@ pub(crate) mod rust {
     height: usize, bit_depth: usize,
   ) {
     if alpha == 0 {
+      return;
+    }
+    #[cfg(wasm_simd)]
+    if crate::asm::wasm::predict::pred_cfl_inner(
+      output, ac, alpha, width, height, bit_depth,
+    ) {
       return;
     }
     debug_assert!(ac.len() >= width * height);
@@ -1210,6 +1247,11 @@ pub(crate) mod rust {
       return;
     }
 
+    #[cfg(wasm_simd)]
+    if crate::asm::wasm::predict::filter_edge(size, strength, edge) {
+      return;
+    }
+
     // Copy the edge buffer to avoid predicting from
     // just-filtered samples.
     let mut edge_filtered = [MaybeUninit::<T>::uninit(); MAX_TX_SIZE * 4 + 1];
@@ -1234,6 +1276,10 @@ pub(crate) mod rust {
   pub(crate) fn upsample_edge<T: Pixel>(
     size: usize, edge: &mut [T], bit_depth: usize,
   ) {
+    #[cfg(wasm_simd)]
+    if crate::asm::wasm::predict::upsample_edge(size, edge, bit_depth) {
+      return;
+    }
     // The input edge should be valid in the -1..size range,
     // where the -1 index is the top-left edge pixel. Since
     // negative indices are unsafe in Rust, the caller is
@@ -1334,8 +1380,17 @@ pub(crate) mod rust {
       let above_len = above.len().min(above_filtered.len() - 1);
       let left_len = left.len().min(left_filtered.len() - 1);
       above_filtered[1..=above_len].clone_from_slice(&above[..above_len]);
-      for i in 1..=left_len {
-        left_filtered[i] = left[left.len() - i];
+      #[cfg(wasm_simd)]
+      let rev_copied = crate::asm::wasm::predict::reverse_copy(
+        &mut left_filtered[1..=left_len],
+        &left[left.len() - left_len..],
+      );
+      #[cfg(not(wasm_simd))]
+      let rev_copied = false;
+      if !rev_copied {
+        for i in 1..=left_len {
+          left_filtered[i] = left[left.len() - i];
+        }
       }
 
       let smooth_filter = ief_params.unwrap().use_smooth_filter();
@@ -1393,7 +1448,14 @@ pub(crate) mod rust {
         upsample_edge(num_px.1, left_filtered, bit_depth);
       }
 
-      left_filtered.reverse();
+      #[cfg(wasm_simd)]
+      let reversed =
+        crate::asm::wasm::predict::reverse_in_place(&mut left_filtered[..]);
+      #[cfg(not(wasm_simd))]
+      let reversed = false;
+      if !reversed {
+        left_filtered.reverse();
+      }
       above_edge = above_filtered;
       left_edge = left_filtered;
     }
@@ -1420,6 +1482,61 @@ pub(crate) mod rust {
     let upsample_left = upsample_left as usize;
     let offset_above = (enable_edge_filter as usize) << upsample_above;
     let offset_left = (enable_edge_filter as usize) << upsample_left;
+
+    #[cfg(wasm_simd)]
+    if p_angle > 90
+      && p_angle < 180
+      && upsample_above == 0
+      && upsample_left == 0
+      && crate::asm::wasm::predict::pred_directional_mid90(
+        output,
+        above_edge,
+        left_edge,
+        top_left_edge,
+        offset_above,
+        offset_left,
+        dx,
+        dy,
+        enable_edge_filter,
+        width,
+        height,
+        bit_depth,
+      )
+    {
+      return;
+    }
+
+    #[cfg(wasm_simd)]
+    if p_angle < 90
+      && upsample_above == 0
+      && crate::asm::wasm::predict::pred_directional_lt90(
+        output,
+        above_edge,
+        offset_above,
+        dx,
+        width,
+        height,
+        bit_depth,
+      )
+    {
+      return;
+    }
+
+    #[cfg(wasm_simd)]
+    if p_angle > 180
+      && upsample_left == 0
+      && crate::asm::wasm::predict::pred_directional_gt180(
+        output,
+        left_edge,
+        offset_left,
+        dy,
+        width,
+        height,
+        bit_depth,
+      )
+    {
+      return;
+    }
 
     if p_angle < 90 {
       for i in 0..height {
