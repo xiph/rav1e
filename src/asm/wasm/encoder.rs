@@ -282,6 +282,64 @@ pub fn raw_tx_dist<T: Coefficient>(coeffs: &[T], rcoeffs: &[T]) -> u64 {
   }
 }
 
+// SAFETY: coeffs points to len valid coefficients.
+#[inline]
+unsafe fn sum_abs_i16(coeffs: *const i16, len: usize) -> u32 {
+  let mut acc = i32x4_splat(0);
+  let mut i = 0;
+  while i + 8 <= len {
+    let v = load_v128(coeffs.add(i) as *const u8);
+    let a = i16x8_abs(v);
+    acc = i32x4_add(acc, i32x4_extend_low_i16x8(a));
+    acc = i32x4_add(acc, i32x4_extend_high_i16x8(a));
+    i += 8;
+  }
+  let mut sum = (i32x4_extract_lane::<0>(acc)
+    .wrapping_add(i32x4_extract_lane::<1>(acc))
+    .wrapping_add(i32x4_extract_lane::<2>(acc))
+    .wrapping_add(i32x4_extract_lane::<3>(acc))) as u32;
+  while i < len {
+    let c = *coeffs.add(i);
+    sum = sum.wrapping_add((c.wrapping_abs() as i32) as u32);
+    i += 1;
+  }
+  sum
+}
+
+// SAFETY: coeffs points to len valid coefficients.
+#[inline]
+unsafe fn sum_abs_i32(coeffs: *const i32, len: usize) -> u32 {
+  let mut acc = i32x4_splat(0);
+  let mut i = 0;
+  while i + 4 <= len {
+    let v = load_v128(coeffs.add(i) as *const u8);
+    acc = i32x4_add(acc, i32x4_abs(v));
+    i += 4;
+  }
+  let mut sum = (i32x4_extract_lane::<0>(acc)
+    .wrapping_add(i32x4_extract_lane::<1>(acc))
+    .wrapping_add(i32x4_extract_lane::<2>(acc))
+    .wrapping_add(i32x4_extract_lane::<3>(acc))) as u32;
+  while i < len {
+    let c = *coeffs.add(i);
+    sum = sum.wrapping_add(c.wrapping_abs() as u32);
+    i += 1;
+  }
+  sum
+}
+
+pub fn sum_abs<T: Coefficient>(coeffs: &[T]) -> u32 {
+  assert!(core::mem::size_of::<T>() == 2 || core::mem::size_of::<T>() == 4);
+  // SAFETY: coeffs slice is valid for its length.
+  unsafe {
+    if core::mem::size_of::<T>() == 2 {
+      sum_abs_i16(coeffs.as_ptr() as *const i16, coeffs.len())
+    } else {
+      sum_abs_i32(coeffs.as_ptr() as *const i32, coeffs.len())
+    }
+  }
+}
+
 pub fn zero_coeffs<T: Coefficient>(dst: &mut [MaybeUninit<T>]) -> &mut [T] {
   assert!(core::mem::size_of::<T>() == 2 || core::mem::size_of::<T>() == 4);
   // SAFETY: zeroing all bytes produces a valid all-zero representation for
@@ -401,6 +459,27 @@ mod test {
           scalar_raw_tx_dist_i32(&coeffs, &rcoeffs)
         );
       }
+    }
+  }
+
+  #[test]
+  fn sum_abs_and_zero_coeffs() {
+    let mut rng = rng();
+    for len in [0usize, 1, 7, 8, 9, 64, 127, 128] {
+      let coeffs: Vec<i16> =
+        (0..len).map(|_| rng.random_range(-1000..1000)).collect();
+      let expected: u32 = coeffs.iter().map(|c| u32::cast_from(c.abs())).sum();
+      assert_eq!(sum_abs(&coeffs), expected);
+      let coeffs32: Vec<i32> =
+        (0..len).map(|_| rng.random_range(-20000..20000)).collect();
+      let expected32: u32 =
+        coeffs32.iter().map(|c| u32::cast_from(c.abs())).sum();
+      assert_eq!(sum_abs(&coeffs32), expected32);
+
+      let mut dst = vec![MaybeUninit::new(0x7fffi16); len];
+      let out = zero_coeffs(&mut dst);
+      assert_eq!(out.len(), len);
+      assert!(out.iter().all(|&v| v == 0));
     }
   }
 }

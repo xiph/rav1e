@@ -62,7 +62,7 @@ pub use partition_unit::*;
 mod superblock_unit;
 pub use superblock_unit::*;
 
-mod transform_unit;
+pub(crate) mod transform_unit;
 pub use transform_unit::TxClass::*;
 pub use transform_unit::*;
 

@@ -555,6 +555,46 @@ where
         self.print_backtrace(s);
       }
     }
+    // Fused fast path for the CDF sizes used by the coefficient coding syntax:
+    // load the old CDF entry once, log it, code the symbol and update the CDF
+    // in registers, then write the new values back once.
+    #[cfg(wasm_simd)]
+    if CDF_LEN >= 2 && CDF_LEN <= crate::context::CDF_LEN_SMALL {
+      assert!((s as usize) < CDF_LEN);
+      let offset = cdf.byte_offset();
+      // The fast path reads the small CDF plus the following count lane as
+      // one unaligned u64. All CDFs are contiguous u16 arrays inside
+      // `CDFContext`, so the read stays inside the struct allocation.
+      assert!(
+        offset
+          <= core::mem::size_of::<CDFContext>() - core::mem::size_of::<u64>()
+      );
+      // SAFETY: `cdf` points into `fc` at `offset`; the check above keeps the
+      // 8-byte read inside `CDFContext`, and the small log partition stores
+      // 4 u16 values plus a u16 offset exactly like `push`.
+      unsafe {
+        use std::ptr;
+        let base = fc as *mut CDFContext as *mut u8;
+        let src = base.add(offset);
+        let raw = ptr::read_unaligned(src as *const u64);
+        log.push_small_preloaded(raw, offset);
+
+        // fl = if s == 0 { 32768 } else { cdf[s - 1] } and fh = cdf[s] are
+        // both extracted from a single shifted copy. For the last symbol
+        // (s == CDF_LEN - 1), `fh` comes from the shifted-out count lane;
+        // the scalar path reads the count there too, and both values have
+        // `fh >> EC_PROB_SHIFT == 0`.
+        let shift = s << 4;
+        let w = ((raw << 16) | 0x8000u64).wrapping_shr(shift);
+        let fl = w as u16;
+        let fh = (w >> 16) as u16;
+        let nms = (CDF_LEN as u32).wrapping_sub(s) as u16;
+        self.store(fl, fh, nms);
+
+        update_cdf_small_regs::<CDF_LEN>(src, raw, s);
+      }
+      return;
+    }
     let cdf = log.push(fc, cdf);
     self.symbol(s, cdf);
 
@@ -930,10 +970,90 @@ pub(crate) fn cdf_to_pdf<const CDF_LEN: usize>(
 }
 
 pub(crate) mod rust {
+  /// Update a small CDF (`N <= 4`) whose old values are already in `raw`
+  /// (little-endian packed u16 lanes) and write the new values back to `src`.
+  /// Semantics are identical to `update_cdf`.
+  ///
+  /// # Safety
+  ///
+  /// `src` must be valid for writes of `N` `u16` values and `raw` must
+  /// contain those values in its low lanes.
+  #[cfg(wasm_simd)]
+  #[inline(always)]
+  pub(crate) unsafe fn update_cdf_small_regs<const N: usize>(
+    src: *mut u8, raw: u64, val: u32,
+  ) {
+    use std::ptr;
+    assert!((2..=4).contains(&N));
+    assert!(!src.is_null());
+    assert!((val as usize) < N);
+    let rate_base = 3 + (N >> 1).min(2);
+    if N == 4 {
+      use core::arch::wasm32::*;
+      // Splatting `raw` fills all lanes with the packed CDF, but only lanes
+      // 0..4 are ever read back, so the upper halves do not matter.
+      let v = i64x2_splat(raw as i64);
+      let count = i16x8_extract_lane::<3>(v) as u16;
+      let rate = (rate_base + ((count >> 4) as usize)) as u32;
+      let new_count = count.wrapping_add(1).wrapping_sub(count >> 5);
+      let add =
+        i16x8_add(v, u16x8_shr(i16x8_sub(i16x8_splat(-32768), v), rate));
+      let sub = i16x8_sub(v, u16x8_shr(v, rate));
+      let mask = i16x8_gt(
+        i16x8_splat(val as i16),
+        i64x2_splat(0x0003_0002_0001_0000i64),
+      );
+      let res = v128_bitselect(add, sub, mask);
+      let res = i16x8_replace_lane::<3>(res, new_count as i16);
+      ptr::write_unaligned(
+        src as *mut u64,
+        i64x2_extract_lane::<0>(res) as u64,
+      );
+    } else if N == 3 {
+      let count = raw.wrapping_shr(32) as u16;
+      let rate = (rate_base + ((count >> 4) as usize)) as u32;
+      let new_count = count.wrapping_add(1).wrapping_sub(count >> 5);
+      let v0 = raw as u16;
+      let v1 = (raw >> 16) as u16;
+      let a0 = v0.wrapping_add((0x8000u16.wrapping_sub(v0)) >> rate);
+      let s0 = v0 - (v0 >> rate);
+      let n0 = if val == 0 { s0 } else { a0 };
+      let a1 = v1.wrapping_add((0x8000u16.wrapping_sub(v1)) >> rate);
+      let s1 = v1 - (v1 >> rate);
+      let n1 = if val <= 1 { s1 } else { a1 };
+      ptr::write_unaligned(src as *mut u32, (n0 as u32) | ((n1 as u32) << 16));
+      ptr::write_unaligned(src.add(4) as *mut u16, new_count);
+    } else if N == 2 {
+      let count = raw.wrapping_shr(16) as u16;
+      let rate = (rate_base + ((count >> 4) as usize)) as u32;
+      let new_count = count.wrapping_add(1).wrapping_sub(count >> 5);
+      let v0 = raw as u16;
+      let a0 = v0.wrapping_add((0x8000u16.wrapping_sub(v0)) >> rate);
+      let s0 = v0 - (v0 >> rate);
+      let n0 = if val > 0 { a0 } else { s0 };
+      ptr::write_unaligned(
+        src as *mut u32,
+        (n0 as u32) | ((new_count as u32) << 16),
+      );
+    } else {
+      unreachable!("invalid small CDF length")
+    }
+  }
+
   // Function to update the CDF for Writer calls that do so.
   #[inline]
   pub fn update_cdf<const N: usize>(cdf: &mut [u16; N], val: u32) {
     use crate::context::CDF_LEN_MAX;
+    #[cfg(wasm_simd)]
+    if N == 4 {
+      // SAFETY: N == 4, so the array has exactly 4 u16 entries.
+      unsafe {
+        let p = cdf.as_mut_ptr();
+        let raw = std::ptr::read_unaligned(p as *const u64);
+        update_cdf_small_regs::<4>(p as *mut u8, raw, val);
+        return;
+      }
+    }
     let nsymbs = cdf.len();
     let mut rate = 3 + (nsymbs >> 1).min(2);
     if let Some(count) = cdf.last_mut() {
@@ -1148,5 +1268,105 @@ mod test {
     assert_eq!(r.symbol(&cdf), 2);
     assert_eq!(r.symbol(&cdf), 2);
     assert_eq!(r.symbol(&cdf), 2);
+  }
+}
+
+#[cfg(all(test, wasm_simd))]
+mod wasm_test {
+  use super::rust;
+  use rand::{rng, RngExt};
+
+  fn scalar_update_cdf<const N: usize>(cdf: &mut [u16; N], val: u32) {
+    let nsymbs = cdf.len();
+    let mut rate = 3 + (nsymbs >> 1).min(2);
+    if let Some(count) = cdf.last_mut() {
+      rate += (*count >> 4) as usize;
+      *count += 1 - (*count >> 5);
+    } else {
+      return;
+    }
+    for (i, v) in cdf[..nsymbs - 1].iter_mut().enumerate() {
+      if i as u32 >= val {
+        *v -= *v >> rate;
+      } else {
+        *v += (32768 - *v) >> rate;
+      }
+    }
+  }
+
+  fn check_update_cdf<const N: usize>() {
+    let mut rng = rng();
+    for trial in 0..20 {
+      let mut base = [0u16; 8];
+      for i in 0..N - 1 {
+        base[i] = if i == 0 {
+          rng.random_range(1..8192)
+        } else {
+          base[i - 1] + rng.random_range(1..8192)
+        };
+      }
+      base[N - 1] = rng.random_range(0..64);
+      let mut ref_cdf = [0u16; N];
+      let mut simd_cdf = [0u16; 8];
+      ref_cdf.copy_from_slice(&base[..N]);
+      simd_cdf.copy_from_slice(&base[..]);
+      let mut raw = [0u8; 8];
+      for i in 0..4 {
+        raw[2 * i..2 * i + 2].copy_from_slice(&base[i].to_le_bytes());
+      }
+      let mut raw_word = 0u64;
+      for (i, b) in raw.iter().enumerate() {
+        raw_word |= (*b as u64) << (8 * i);
+      }
+      for _ in 0..40 {
+        let val = rng.random_range(0..N as u32);
+        scalar_update_cdf(&mut ref_cdf, val);
+        // SAFETY: N <= 4, so simd_cdf holds at least 4 u16 entries and the
+        // raw word covers the first 4 entries.
+        unsafe {
+          rust::update_cdf_small_regs::<N>(
+            simd_cdf.as_mut_ptr() as *mut u8,
+            raw_word,
+            val,
+          );
+        }
+        // Refresh the raw word for the next iteration.
+        raw_word = simd_cdf[0] as u64
+          | ((simd_cdf[1] as u64) << 16)
+          | ((simd_cdf[2] as u64) << 32)
+          | ((simd_cdf[3] as u64) << 48);
+        assert_eq!(
+          simd_cdf[..N],
+          ref_cdf[..],
+          "update_cdf N={} trial={}",
+          N,
+          trial
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn update_cdf_small_matches_scalar() {
+    check_update_cdf::<2>();
+    check_update_cdf::<3>();
+    check_update_cdf::<4>();
+  }
+
+  #[test]
+  fn update_cdf_n4_matches_scalar() {
+    let mut rng = rng();
+    for _ in 0..50 {
+      let mut base = [7296u16, 3819, 5716, 0];
+      base[3] = rng.random_range(0..64);
+      let mut ref_cdf = base;
+      let mut simd_cdf = base;
+      for _ in 0..30 {
+        let val = rng.random_range(0..4u32);
+        scalar_update_cdf(&mut ref_cdf, val);
+        rust::update_cdf(&mut simd_cdf, val);
+        assert_eq!(simd_cdf, ref_cdf);
+      }
+    }
   }
 }

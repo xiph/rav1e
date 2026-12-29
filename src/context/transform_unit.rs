@@ -234,10 +234,11 @@ pub const TX_PAD_TOP: usize = 2;
 pub const TX_PAD_BOTTOM: usize = 4;
 pub const TX_PAD_VER: usize = TX_PAD_TOP + TX_PAD_BOTTOM;
 // Pad 16 extra bytes to avoid reading overflow in SIMD optimization.
-const TX_PAD_END: usize = 16;
+pub(crate) const TX_PAD_END: usize = 16;
 pub const TX_PAD_2D: usize = (MAX_CODED_TX_SIZE + TX_PAD_HOR)
   * (MAX_CODED_TX_SIZE + TX_PAD_VER)
   + TX_PAD_END;
+const _: () = assert!(TX_PAD_HOR == 1 << TX_PAD_HOR_LOG2);
 
 const TX_CLASSES: usize = 3;
 
@@ -781,12 +782,24 @@ impl ContextWriter<'_> {
     &self, coeffs: &[T], height: usize, levels: &mut [u8],
     levels_stride: usize,
   ) {
-    // Coefficients and levels are transposed from how they work in the spec
-    for (coeffs_col, levels_col) in
-      coeffs.chunks_exact(height).zip(levels.chunks_exact_mut(levels_stride))
+    #[cfg(wasm_simd)]
     {
-      for (coeff, level) in coeffs_col.iter().zip(levels_col) {
-        *level = coeff.abs().min(T::cast_from(127)).as_();
+      crate::asm::wasm::nz_map::txb_init_levels(
+        coeffs,
+        height,
+        levels,
+        levels_stride,
+      );
+    }
+    #[cfg(not(wasm_simd))]
+    {
+      // Coefficients and levels are transposed from how they work in the spec
+      for (coeffs_col, levels_col) in
+        coeffs.chunks_exact(height).zip(levels.chunks_exact_mut(levels_stride))
+      {
+        for (coeff, level) in coeffs_col.iter().zip(levels_col) {
+          *level = coeff.abs().min(T::cast_from(127)).as_();
+        }
       }
     }
   }
@@ -917,6 +930,13 @@ impl ContextWriter<'_> {
 
     let scan = &scan[..usize::from(eob)];
     let coeffs = &mut coeff_contexts_no_scan[..usize::from(eob)];
+    #[cfg(wasm_simd)]
+    if crate::asm::wasm::nz_map::get_nz_map_contexts(
+      levels, scan, eob, tx_size, tx_class, coeffs,
+    ) {
+      // SAFETY: every element has been initialized
+      return unsafe { slice_assume_init_mut(coeffs) };
+    }
     for (i, (coeff, pos)) in
       coeffs.iter_mut().zip(scan.iter().copied()).enumerate()
     {

@@ -100,6 +100,14 @@ pub struct CDFOffset<const CDF_LEN: usize> {
   phantom: PhantomData<[u16; CDF_LEN]>,
 }
 
+#[cfg(wasm_simd)]
+impl<const CDF_LEN: usize> CDFOffset<CDF_LEN> {
+  #[inline(always)]
+  pub(crate) fn byte_offset(&self) -> usize {
+    self.offset
+  }
+}
+
 impl CDFContext {
   pub fn new(quantizer: u8) -> CDFContext {
     let qctx = match quantizer {
@@ -611,6 +619,23 @@ impl<const CDF_LEN_MAX_PLUS_1: usize>
       let dst = self.data.as_mut_ptr().add(len) as *mut u16;
       let base = fc as *mut _ as *mut u8;
       let src = base.add(cdf.offset) as *const u16;
+      #[cfg(wasm_simd)]
+      {
+        use core::arch::wasm32::*;
+        use std::ptr;
+        if CDF_LEN_MAX_PLUS_1 == 5 {
+          // 4 u16 values (8 bytes) copied as a single unaligned u64.
+          let raw = ptr::read_unaligned(src as *const u64);
+          ptr::write_unaligned(dst as *mut u64, raw);
+        } else {
+          // 16 u16 values (32 bytes) copied as two unaligned v128 values.
+          let a = ptr::read_unaligned(src as *const v128);
+          let b = ptr::read_unaligned(src.add(8) as *const v128);
+          ptr::write_unaligned(dst as *mut v128, a);
+          ptr::write_unaligned(dst.add(8) as *mut v128, b);
+        }
+      }
+      #[cfg(not(wasm_simd))]
       dst.copy_from_nonoverlapping(src, CDF_LEN_MAX_PLUS_1 - 1);
       *dst.add(CDF_LEN_MAX_PLUS_1 - 1) = cdf.offset as u16;
       self.data.set_len(new_len);
@@ -635,6 +660,21 @@ impl<const CDF_LEN_MAX_PLUS_1: usize>
         let src = src as *mut u16;
         let offset = *src.add(CDF_LEN_MAX_PLUS_1 - 1) as usize;
         let dst = base.add(offset) as *mut u16;
+        #[cfg(wasm_simd)]
+        {
+          use core::arch::wasm32::*;
+          use std::ptr;
+          if CDF_LEN_MAX_PLUS_1 == 5 {
+            let raw = ptr::read_unaligned(src as *const u64);
+            ptr::write_unaligned(dst as *mut u64, raw);
+          } else {
+            let a = ptr::read_unaligned(src as *const v128);
+            let b = ptr::read_unaligned(src.add(8) as *const v128);
+            ptr::write_unaligned(dst as *mut v128, a);
+            ptr::write_unaligned(dst.add(8) as *mut v128, b);
+          }
+        }
+        #[cfg(not(wasm_simd))]
         dst.copy_from_nonoverlapping(src, CDF_LEN_MAX_PLUS_1 - 1);
       }
       self.data.set_len(len);
@@ -642,7 +682,7 @@ impl<const CDF_LEN_MAX_PLUS_1: usize>
   }
 }
 
-const CDF_LEN_SMALL: usize = 4;
+pub(crate) const CDF_LEN_SMALL: usize = 4;
 
 pub struct CDFContextLog {
   small: CDFContextLogPartition<{ CDF_LEN_SMALL + 1 }>,
@@ -685,6 +725,23 @@ impl CDFContextLog {
   pub fn clear(&mut self) {
     self.small.data.clear();
     self.large.data.clear();
+  }
+  /// Push a pre-loaded raw CDF entry (`CDF_LEN <= CDF_LEN_SMALL`) into the
+  /// small partition, storing the raw old values together with the byte
+  /// offset of the CDF in `fc`. Maintains the same layout and rollback
+  /// semantics as `push`.
+  #[cfg(wasm_simd)]
+  #[inline(always)]
+  pub(crate) fn push_small_preloaded(&mut self, raw: u64, offset: usize) {
+    assert!(u16::try_from(offset).is_ok());
+    let entry = [
+      raw as u16,
+      (raw >> 16) as u16,
+      (raw >> 32) as u16,
+      (raw >> 48) as u16,
+      offset as u16,
+    ];
+    self.small.data.push(entry);
   }
 }
 
