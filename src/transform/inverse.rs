@@ -12,6 +12,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::transform::inverse::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::transform::inverse::*;
+  } else if #[cfg(wasm_simd)] {
+    pub use crate::asm::wasm::transform::inverse::*;
   } else {
     pub use self::rust::*;
   }
@@ -52,7 +54,7 @@ pub fn av1_iwht4(input: &[i32], output: &mut [i32], _range: usize) {
   output[3] = s2 + s1;
 }
 
-static COSPI_INV: [i32; 64] = [
+pub(crate) static COSPI_INV: [i32; 64] = [
   4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948,
   3920, 3889, 3857, 3822, 3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461,
   3406, 3349, 3290, 3229, 3166, 3102, 3035, 2967, 2896, 2824, 2751, 2675,
@@ -61,9 +63,9 @@ static COSPI_INV: [i32; 64] = [
   201, 101,
 ];
 
-static SINPI_INV: [i32; 5] = [0, 1321, 2482, 3344, 3803];
+pub(crate) static SINPI_INV: [i32; 5] = [0, 1321, 2482, 3344, 3803];
 
-const INV_COS_BIT: usize = 12;
+pub(crate) const INV_COS_BIT: usize = 12;
 
 /// # Panics
 ///
@@ -1707,6 +1709,6 @@ pub(crate) mod rust {
   /* From AV1 Spec.
   https://aomediacodec.github.io/av1-spec/#2d-inverse-transform-process
   */
-  const INV_INTERMEDIATE_SHIFTS: [usize; TxSize::TX_SIZES_ALL] =
+  pub(crate) const INV_INTERMEDIATE_SHIFTS: [usize; TxSize::TX_SIZES_ALL] =
     [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2];
 }

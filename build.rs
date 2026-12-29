@@ -264,6 +264,14 @@ fn main() {
     }
   }
 
+  if arch == "wasm32"
+    && env::var("CARGO_CFG_TARGET_FEATURE")
+      .map(|f| f.split(',').any(|x| x == "simd128"))
+      .unwrap_or(false)
+  {
+    println!("cargo:rustc-cfg={}", "wasm_simd");
+  }
+
   if os == "windows" && cfg!(feature = "decode_test") {
     panic!("Unsupported feature on this platform!");
   }

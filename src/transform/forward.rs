@@ -17,6 +17,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::transform::forward::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::transform::forward::*;
+  } else if #[cfg(wasm_simd)] {
+    pub use crate::asm::wasm::transform::forward::*;
   } else {
     pub use self::rust::*;
   }

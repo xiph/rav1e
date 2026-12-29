@@ -290,6 +290,10 @@ impl QuantizationContext {
         .align_power_of_two_and_shift(self.log_tx_scale),
     );
     let eob = {
+      #[cfg(wasm_simd)]
+      let eob_minus_one =
+        crate::asm::wasm::quantize::eob_minus_one(coeffs, iscan, deadzone);
+      #[cfg(not(wasm_simd))]
       let eob_minus_one = iscan
         .iter()
         .zip(coeffs)
@@ -314,28 +318,45 @@ impl QuantizationContext {
     // coefficients, most bits will be spent on coding its magnitude.
     // To that end, we want to bias more toward rounding to zero for
     // that tail of zeroes and ones than we do for the larger coefficients.
-    let mut level_mode = 1;
     let ac_quant = self.ac_quant.get() as u32;
-    for &pos in scan.iter().take(usize::from(eob)).skip(1) {
-      let coeff = i32::cast_from(coeffs[pos as usize]) << self.log_tx_scale;
-      let abs_coeff = coeff.unsigned_abs();
+    #[cfg(wasm_simd)]
+    {
+      crate::asm::wasm::quantize::quantize_ac(
+        coeffs,
+        qcoeffs,
+        scan,
+        usize::from(eob),
+        self.log_tx_scale,
+        ac_quant,
+        self.ac_offset0,
+        self.ac_offset1,
+        self.ac_mul_add,
+      );
+    }
+    #[cfg(not(wasm_simd))]
+    {
+      let mut level_mode = 1;
+      for &pos in scan.iter().take(usize::from(eob)).skip(1) {
+        let coeff = i32::cast_from(coeffs[pos as usize]) << self.log_tx_scale;
+        let abs_coeff = coeff.unsigned_abs();
 
-      let level0 = divu_pair(abs_coeff, self.ac_mul_add);
-      let offset = if level0 > 1 - level_mode {
-        self.ac_offset1
-      } else {
-        self.ac_offset0
-      };
+        let level0 = divu_pair(abs_coeff, self.ac_mul_add);
+        let offset = if level0 > 1 - level_mode {
+          self.ac_offset1
+        } else {
+          self.ac_offset0
+        };
 
-      let abs_qcoeff: u32 =
-        level0 + (abs_coeff + offset >= (level0 + 1) * ac_quant) as u32;
-      if level_mode != 0 && abs_qcoeff == 0 {
-        level_mode = 0;
-      } else if abs_qcoeff > 1 {
-        level_mode = 1;
+        let abs_qcoeff: u32 =
+          level0 + (abs_coeff + offset >= (level0 + 1) * ac_quant) as u32;
+        if level_mode != 0 && abs_qcoeff == 0 {
+          level_mode = 0;
+        } else if abs_qcoeff > 1 {
+          level_mode = 1;
+        }
+
+        qcoeffs[pos as usize] = T::cast_from(copysign(abs_qcoeff, coeff));
       }
-
-      qcoeffs[pos as usize] = T::cast_from(copysign(abs_qcoeff, coeff));
     }
 
     // Rather than zeroing the tail in scan order, assume that qcoeffs is
@@ -365,21 +386,30 @@ pub mod rust {
     tx_size: TxSize, bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8,
     _cpu: CpuFeatureLevel,
   ) {
-    let log_tx_scale = get_log_tx_scale(tx_size) as i32;
-    let offset = (1 << log_tx_scale) - 1;
-
-    let dc_quant = dc_q(qindex, dc_delta_q, bit_depth).get() as i32;
-    let ac_quant = ac_q(qindex, ac_delta_q, bit_depth).get() as i32;
-
-    for (i, (r, c)) in rcoeffs
-      .iter_mut()
-      .zip(coeffs.iter().map(|&c| i32::cast_from(c)))
-      .enumerate()
+    #[cfg(wasm_simd)]
     {
-      let quant = if i == 0 { dc_quant } else { ac_quant };
-      r.write(T::cast_from(
-        (c * quant + ((c >> 31) & offset)) >> log_tx_scale,
-      ));
+      crate::asm::wasm::quantize::dequantize(
+        qindex, coeffs, rcoeffs, tx_size, bit_depth, dc_delta_q, ac_delta_q,
+      );
+    }
+    #[cfg(not(wasm_simd))]
+    {
+      let log_tx_scale = get_log_tx_scale(tx_size) as i32;
+      let offset = (1 << log_tx_scale) - 1;
+
+      let dc_quant = dc_q(qindex, dc_delta_q, bit_depth).get() as i32;
+      let ac_quant = ac_q(qindex, ac_delta_q, bit_depth).get() as i32;
+
+      for (i, (r, c)) in rcoeffs
+        .iter_mut()
+        .zip(coeffs.iter().map(|&c| i32::cast_from(c)))
+        .enumerate()
+      {
+        let quant = if i == 0 { dc_quant } else { ac_quant };
+        r.write(T::cast_from(
+          (c * quant + ((c >> 31) & offset)) >> log_tx_scale,
+        ));
+      }
     }
   }
 }

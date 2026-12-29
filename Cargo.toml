@@ -173,6 +173,7 @@ level = "warn"
 check-cfg = [
   'cfg(nasm_x86_64)',
   'cfg(asm_neon)',
+  'cfg(wasm_simd)',
   'cfg(cargo_c)',
   'cfg(fuzzing)',
 ]

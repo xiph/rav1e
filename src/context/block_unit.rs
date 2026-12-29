@@ -1806,6 +1806,9 @@ impl ContextWriter<'_> {
     let coeffs = &mut coeffs_storage.data;
     coeffs.extend(scan.iter().map(|&scan_idx| coeffs_in[scan_idx as usize]));
 
+    #[cfg(wasm_simd)]
+    let cul_level: u32 = crate::asm::wasm::encoder::sum_abs(coeffs);
+    #[cfg(not(wasm_simd))]
     let cul_level: u32 = coeffs.iter().map(|c| u32::cast_from(c.abs())).sum();
 
     let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
