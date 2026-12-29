@@ -2173,7 +2173,10 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
 
   if let Some(enc_stats) = enc_stats {
-    let pixels = tx_size.area();
+    // Blocks can extend past the edges of the frame
+    let width_mi = bsize.width_mi().min(ts.mi_width - tile_bo.0.x);
+    let height_mi = bsize.height_mi().min(ts.mi_height - tile_bo.0.y);
+    let pixels = (width_mi * height_mi) << (2 * MI_SIZE_LOG2);
     enc_stats.block_size_counts[bsize as usize] += pixels;
     enc_stats.tx_type_counts[tx_type as usize] += pixels;
     enc_stats.luma_pred_mode_counts[luma_mode as usize] += pixels;
@@ -2684,6 +2687,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
   let w_pre_checkpoint = w_pre_cdef.checkpoint();
   let w_post_checkpoint = w_post_cdef.checkpoint();
+  let enc_stats_checkpoint = enc_stats.clone();
 
   // Code the whole block
   if !must_split {
@@ -2772,6 +2776,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       cw.rollback(&cw_checkpoint);
       w_pre_cdef.rollback(&w_pre_checkpoint);
       w_post_cdef.rollback(&w_post_checkpoint);
+      enc_stats.clone_from(&enc_stats_checkpoint);
 
       let subsize = bsize.subsize(partition).unwrap();
       let hbsw = subsize.width_mi(); // Half the block size width in blocks
@@ -2857,6 +2862,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       cw.rollback(&cw_checkpoint);
       w_pre_cdef.rollback(&w_pre_checkpoint);
       w_post_cdef.rollback(&w_post_checkpoint);
+      enc_stats.clone_from(&enc_stats_checkpoint);
 
       assert!(best_partition != PartitionType::PARTITION_NONE || !must_split);
       let subsize = bsize.subsize(best_partition).unwrap();
