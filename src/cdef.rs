@@ -485,24 +485,30 @@ pub fn cdef_filter_superblock<T: Pixel>(
             height: ysize,
           });
 
-          if !skip {
-            let local_pri_strength;
-            let local_sec_strength;
+          let (local_pri_strength, local_sec_strength) = if p == 0 {
+            (
+              adjust_strength(cdef_pri_y_strength << coeff_shift, var),
+              cdef_sec_y_strength << coeff_shift,
+            )
+          } else {
+            (
+              cdef_pri_uv_strength << coeff_shift,
+              cdef_sec_uv_strength << coeff_shift,
+            )
+          };
+
+          // The filter doesn't change the block when both strengths are 0
+          if !skip && (local_pri_strength != 0 || local_sec_strength != 0) {
             let mut local_damping: i32 = cdef_damping + coeff_shift;
             // See `Cdef_Uv_Dir` constant lookup table in Section 7.15.1
             // <https://aomediacodec.github.io/av1-spec/#cdef-block-process>
             let local_dir = if p == 0 {
-              local_pri_strength =
-                adjust_strength(cdef_pri_y_strength << coeff_shift, var);
-              local_sec_strength = cdef_sec_y_strength << coeff_shift;
               if cdef_pri_y_strength != 0 {
                 dir as usize
               } else {
                 0
               }
             } else {
-              local_pri_strength = cdef_pri_uv_strength << coeff_shift;
-              local_sec_strength = cdef_sec_uv_strength << coeff_shift;
               local_damping -= 1;
               if cdef_pri_uv_strength != 0 {
                 if xdec != ydec {
@@ -556,9 +562,7 @@ pub fn cdef_filter_superblock<T: Pixel>(
           } else {
             // no filtering, but we need to copy input to output
             for i in 0..ysize {
-              for j in 0..xsize {
-                out_block[i][j] = in_slice[i][j];
-              }
+              out_block[i][..xsize].copy_from_slice(&in_slice[i][..xsize]);
             }
           }
         }
@@ -621,5 +625,61 @@ pub fn cdef_filter_tile<T: Pixel>(
         fi, input, output, tb, tile_sbo, cdef_index, &cdef_dirs,
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::util::Pixel;
+
+  fn zero_strength_is_identity<T: Pixel>(bit_depth: usize) {
+    let mask = (1 << bit_depth) - 1;
+    let data: Vec<T> = (0..16 * 16u32)
+      .map(|i| T::cast_from(i.wrapping_mul(2_654_435_761) >> 16 & mask))
+      .collect();
+    let input = Plane::from_slice(&data, 16);
+    let src = input.slice(PlaneOffset { x: 4, y: 4 });
+
+    for (xdec, ydec) in [(0, 0), (1, 0), (1, 1)] {
+      for edges in 0..=CDEF_HAVE_ALL {
+        for dir in 0..8 {
+          let mut output = Plane::from_slice(&[T::cast_from(0u8); 64], 8);
+          // SAFETY: The input has at least 4 pixels around the block.
+          unsafe {
+            cdef_filter_block(
+              &mut output.as_region_mut(),
+              src.as_ptr(),
+              input.cfg.stride as isize,
+              0,
+              0,
+              dir,
+              4 + bit_depth as i32 - 8,
+              bit_depth,
+              xdec,
+              ydec,
+              edges,
+              CpuFeatureLevel::default(),
+            );
+          }
+          for y in 0..8 >> ydec {
+            let width = 8 >> xdec;
+            assert_eq!(output.row(y as isize)[..width], src[y][..width]);
+          }
+        }
+      }
+    }
+  }
+
+  // `cdef_filter_superblock` relies on this to skip the filter
+  #[test]
+  fn zero_strength_is_identity_u8() {
+    zero_strength_is_identity::<u8>(8);
+  }
+
+  #[test]
+  fn zero_strength_is_identity_u16() {
+    zero_strength_is_identity::<u16>(10);
+    zero_strength_is_identity::<u16>(12);
   }
 }
