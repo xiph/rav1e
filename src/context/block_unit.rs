@@ -1793,21 +1793,6 @@ impl ContextWriter<'_> {
     debug_assert!(frame_clipped_txw != 0);
     debug_assert!(frame_clipped_txh != 0);
 
-    let is_inter = pred_mode >= PredictionMode::NEARESTMV;
-
-    // Note: Both intra and inter mode uses inter scan order. Surprised?
-    let scan: &[u16] = &av1_scan_orders[tx_size as usize][tx_type as usize]
-      .scan[..usize::from(eob)];
-    let height = av1_get_coded_tx_size(tx_size).height();
-
-    // Create a slice with coeffs in scan order
-    let mut coeffs_storage: Aligned<ArrayVec<T, { 32 * 32 }>> =
-      Aligned::new(ArrayVec::new());
-    let coeffs = &mut coeffs_storage.data;
-    coeffs.extend(scan.iter().map(|&scan_idx| coeffs_in[scan_idx as usize]));
-
-    let cul_level: u32 = coeffs.iter().map(|c| u32::cast_from(c.abs())).sum();
-
     let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
     let txb_ctx = self.bc.get_txb_ctx(
       plane_bsize,
@@ -1829,6 +1814,13 @@ impl ContextWriter<'_> {
       self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, 0);
       return false;
     }
+
+    // Read the original coefficients through the scan table. This avoids
+    // a second 32x32 coefficient array and keeps zero blocks off this path.
+    let is_inter = pred_mode >= PredictionMode::NEARESTMV;
+    let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+      [..usize::from(eob)];
+    let height = av1_get_coded_tx_size(tx_size).height();
 
     let mut levels_buf = [0u8; TX_PAD_2D];
     let levels: &mut [u8] =
@@ -1853,10 +1845,10 @@ impl ContextWriter<'_> {
 
     self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
     self.encode_coeffs(
-      coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
+      coeffs_in, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
     );
     let cul_level =
-      self.encode_coeff_signs(coeffs, w, plane_type, txb_ctx, cul_level);
+      self.encode_coeff_signs(coeffs_in, scan, w, plane_type, txb_ctx);
     self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, cul_level as u8);
     true
   }
@@ -1938,12 +1930,10 @@ impl ContextWriter<'_> {
 
     let scan_with_ctx =
       scan.iter().copied().zip(coeff_contexts.iter().copied());
-    for (c, ((pos, coeff_ctx), v)) in
-      scan_with_ctx.zip(coeffs.iter().copied()).enumerate().rev()
-    {
+    for (c, (pos, coeff_ctx)) in scan_with_ctx.enumerate().rev() {
       let pos = pos as usize;
       let coeff_ctx = coeff_ctx as usize;
-      let level = v.abs();
+      let level = coeffs[pos].abs();
 
       if c == usize::from(eob) - 1 {
         symbol_with_update!(
@@ -1984,17 +1974,20 @@ impl ContextWriter<'_> {
   }
 
   fn encode_coeff_signs<T: Coefficient, W: Writer>(
-    &mut self, coeffs: &[T], w: &mut W, plane_type: usize, txb_ctx: TXB_CTX,
-    orig_cul_level: u32,
+    &mut self, coeffs: &[T], scan: &[u16], w: &mut W, plane_type: usize,
+    txb_ctx: TXB_CTX,
   ) -> u32 {
+    let mut cul_level = 0u32;
     // Loop to code all signs in the transform block,
     // starting with the sign of DC (if applicable)
-    for (c, &v) in coeffs.iter().enumerate() {
+    for (c, &pos) in scan.iter().enumerate() {
+      let v = coeffs[pos as usize];
       if v == T::cast_from(0) {
         continue;
       }
 
       let level = v.abs();
+      cul_level += u32::cast_from(level);
       let sign = u32::from(v < T::cast_from(0));
       if c == 0 {
         let cdf = &self.fc.dc_sign_cdf[plane_type][txb_ctx.dc_sign_ctx];
@@ -2010,8 +2003,7 @@ impl ContextWriter<'_> {
       }
     }
 
-    let mut new_cul_level =
-      cmp::min(COEFF_CONTEXT_MASK as u32, orig_cul_level);
+    let mut new_cul_level = cmp::min(COEFF_CONTEXT_MASK as u32, cul_level);
 
     BlockContext::set_dc_sign(&mut new_cul_level, i32::cast_from(coeffs[0]));
 
