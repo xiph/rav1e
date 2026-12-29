@@ -65,6 +65,15 @@ jobs:
           --no-default-features
           -F wasm
 
+      - name: Run cargo check (wasm32 simd128)
+        env:
+          RUSTFLAGS: "-Dwarnings -C target-feature=+simd128"
+        run: >
+          cargo check
+          --target wasm32-unknown-unknown
+          --no-default-features
+          -F wasm
+
       - name: Run cargo check (wasi)
         run: >
           cargo check
@@ -78,6 +87,33 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       RUSTFLAGS: "-Dwarnings"
+      CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install wasmtime
+        uses: taiki-e/install-action@wasmtime
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: >
+          cargo test
+          --target wasm32-wasip2
+          --no-default-features
+
+  wasm-simd:
+    runs-on: ubuntu-24.04
+    needs: [rustfmt-clippy, msrv]
+
+    env:
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: "-Dwarnings -C target-feature=+simd128"
       CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
 
     steps:
