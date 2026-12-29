@@ -22,6 +22,8 @@ cfg_if::cfg_if! {
     pub(crate) use crate::asm::x86::cdef::*;
   } else if #[cfg(asm_neon)] {
     pub(crate) use crate::asm::aarch64::cdef::*;
+  } else if #[cfg(wasm_simd)] {
+    pub(crate) use crate::asm::wasm::cdef::*;
   } else {
     pub(crate) use self::rust::*;
   }
@@ -142,6 +144,7 @@ pub(crate) mod rust {
     best_dir as i32
   }
 
+  #[cfg_attr(wasm_simd, allow(dead_code))]
   #[inline(always)]
   fn constrain(diff: i32, threshold: i32, damping: i32) -> i32 {
     if threshold != 0 {
@@ -193,6 +196,7 @@ pub(crate) mod rust {
     }
   }
 
+  #[cfg_attr(wasm_simd, allow(dead_code))]
   #[cold_for_target_arch("x86_64")]
   #[allow(clippy::erasing_op, clippy::identity_op, clippy::neg_multiply)]
   pub(crate) unsafe fn cdef_filter_block<T: Pixel, U: Pixel>(
