@@ -33,7 +33,9 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
       dav1d_default_settings(settings.as_mut_ptr());
 
       // Was initialized by dav1d_default_settings().
-      let settings = settings.assume_init();
+      let mut settings = settings.assume_init();
+      // Compare every reconstruction, including the last frames of short clips.
+      settings.max_frame_delay = 1;
 
       let mut dec: Dav1dDecoder<T> =
         Dav1dDecoder { dec: ptr::null_mut(), pixel: PhantomData };
