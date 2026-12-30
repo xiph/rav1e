@@ -297,7 +297,7 @@ jobs:
             ${{ env.SDE_PATH }}/sde -icx --
         run: |
           cargo test --workspace --target x86_64-unknown-linux-gnu \
-                     --lib --test doctests \
+                     --lib --bins --test doctests \
                      --features=decode_test,decode_test_dav1d,quick_test
           cargo test --workspace --target x86_64-unknown-linux-gnu \
                      --doc \
