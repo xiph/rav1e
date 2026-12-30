@@ -756,12 +756,23 @@ pub fn calculate_frame_metrics<T: Pixel>(
         psnr: Some(
           psnr::calculate_frame_psnr(frame1, frame2, bit_depth, cs).unwrap(),
         ),
-        psnr_hvs: Some(
-          psnr_hvs::calculate_frame_psnr_hvs(frame1, frame2, bit_depth, cs)
-            .unwrap(),
-        ),
         ..Default::default()
       };
+
+      // The other metrics can't handle the empty chroma planes of monochrome
+      // frames. The planes added here are identical, so they don't count as
+      // a difference.
+      let with_chroma = (cs == ChromaSampling::Cs400).then(|| {
+        [frame1, frame2].map(|frame| with_neutral_chroma(frame, bit_depth))
+      });
+      let [frame1, frame2] = match &with_chroma {
+        Some([frame1, frame2]) => [frame1, frame2],
+        None => [frame1, frame2],
+      };
+
+      let psnr_hvs =
+        psnr_hvs::calculate_frame_psnr_hvs(frame1, frame2, bit_depth, cs);
+      metrics.psnr_hvs = Some(psnr_hvs.unwrap());
       let ssim = ssim::calculate_frame_ssim(frame1, frame2, bit_depth, cs);
       metrics.ssim = Some(ssim.unwrap());
       let ms_ssim =
@@ -773,5 +784,87 @@ pub fn calculate_frame_metrics<T: Pixel>(
       // TODO VMAF
       metrics
     }
+  }
+}
+
+/// Replaces the chroma planes with neutral ones, subsampled as for 4:2:0.
+fn with_neutral_chroma<T: Pixel>(
+  frame: &Frame<T>, bit_depth: usize,
+) -> Frame<T> {
+  let luma = frame.planes[0].clone();
+  let mut chroma = Plane::new(
+    luma.cfg.width.div_ceil(2),
+    luma.cfg.height.div_ceil(2),
+    1,
+    1,
+    0,
+    0,
+  );
+  chroma.data.fill(T::cast_from(1u16 << (bit_depth - 1)));
+  Frame { planes: [luma, chroma.clone(), chroma] }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  fn luma<T: Pixel>(
+    width: usize, height: usize, bit_depth: usize, noise: usize,
+  ) -> Plane<T> {
+    let mut plane = Plane::new(width, height, 0, 0, 0, 0);
+    for (y, row) in plane.rows_iter_mut().enumerate() {
+      for (x, pixel) in row.iter_mut().enumerate() {
+        let value = 40 + (x * 3 + y * 5) % 128 + (x * y) % (noise + 1);
+        *pixel = T::cast_from((value << (bit_depth - 8)) as u16);
+      }
+    }
+    plane
+  }
+
+  fn monochrome_metrics<T: Pixel>(
+    width: usize, height: usize, bit_depth: usize,
+  ) {
+    let mono = |noise| Frame::<T> {
+      planes: [
+        luma(width, height, bit_depth, noise),
+        Plane::new(0, 0, 0, 0, 0, 0),
+        Plane::new(0, 0, 0, 0, 0, 0),
+      ],
+    };
+    let (source, rec) = (mono(0), mono(8));
+    let metrics = |a: &Frame<T>, b: &Frame<T>, cs| {
+      calculate_frame_metrics(a, b, bit_depth, cs, MetricsEnabled::All)
+    };
+    let actual = metrics(&source, &rec, ChromaSampling::Cs400);
+
+    // The luma metrics are those of a 4:2:0 frame with the same luma
+    let expected = metrics(
+      &with_neutral_chroma(&source, bit_depth),
+      &with_neutral_chroma(&rec, bit_depth),
+      ChromaSampling::Cs420,
+    );
+    for (actual, expected) in [
+      (actual.psnr, expected.psnr),
+      (actual.psnr_hvs, expected.psnr_hvs),
+      (actual.ssim, expected.ssim),
+      (actual.ms_ssim, expected.ms_ssim),
+    ] {
+      let (avg, y) = (actual.unwrap().avg, expected.unwrap().y);
+      assert!(avg.is_finite());
+      assert!((avg - y).abs() < 1e-6, "{avg} != {y}");
+    }
+    assert!(actual.ciede.unwrap() < 100.);
+    assert_eq!(actual.ciede, expected.ciede);
+  }
+
+  #[test]
+  fn monochrome_metrics_u8() {
+    monochrome_metrics::<u8>(192, 176, 8);
+    monochrome_metrics::<u8>(177, 193, 8);
+  }
+
+  #[test]
+  fn monochrome_metrics_u16() {
+    monochrome_metrics::<u16>(192, 176, 10);
   }
 }
