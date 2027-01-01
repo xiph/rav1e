@@ -306,12 +306,17 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_bit(false)?; // decoder model info present flag
       }
 
-      self.write_bit(false)?; // initial display delay present flag
+      // initial display delay present flag
+      self.write_bit(fi.sequence.display_model_info_present_flag)?;
       self.write::<5, u8>(0)?; // one operating point
       self.write::<12, u16>(0)?; // idc
       self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
       if fi.sequence.level_idx[0] > 7 {
         self.write::<1, u8>(0)?; // tier
+      }
+      if fi.sequence.display_model_info_present_flag {
+        self.write_bit(true)?; // initial display delay present for this op
+        self.write::<4, u8>(fi.sequence.initial_display_delay_minus_1)?;
       }
     }
 

@@ -2379,3 +2379,27 @@ fn max_quantizer_bounds_correctly() {
     }
   }
 }
+
+#[interpolate_test(reorder, false)]
+#[interpolate_test(low_latency, true)]
+fn initial_display_delay(low_latency: bool) {
+  let config = EncoderConfig { low_latency, ..Default::default() };
+  let inter_cfg = crate::api::internal::InterConfig::new(&config);
+
+  // Decode one frame per frame interval, and find the smallest delay for which
+  // every frame is decoded by the time it has to be shown.
+  let mut decoded = 1; // the keyframe
+  let mut delay = 1;
+  for output_frameno in 1..=60 {
+    let idx = inter_cfg.get_idx_in_group_output(output_frameno);
+    if !inter_cfg.get_show_existing_frame(idx) {
+      decoded += 1;
+    }
+    if inter_cfg.get_show_frame(idx) {
+      let display_time =
+        u64::from(inter_cfg.get_order_hint(output_frameno, idx));
+      delay = delay.max(decoded - display_time);
+    }
+  }
+  assert_eq!(inter_cfg.initial_display_delay(), delay);
+}

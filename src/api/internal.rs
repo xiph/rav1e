@@ -191,6 +191,17 @@ impl InterConfig {
     self.max_reordering_latency() + 1
   }
 
+  /// Number of frames that have to be decoded before the first one is shown,
+  /// so that a decoder that decodes one frame per frame interval has every
+  /// frame ready in time.
+  ///
+  /// The shown frame that follows the hidden frames at the start of a group is
+  /// the one that needs this. Frames that show an existing frame make up for
+  /// the hidden frames, so the delay doesn't grow from group to group.
+  pub(crate) const fn initial_display_delay(&self) -> u64 {
+    self.pyramid_depth + 1
+  }
+
   pub(crate) const fn allowed_ref_frames(&self) -> &[RefType] {
     use crate::partition::RefType::*;
     if self.reorder {
