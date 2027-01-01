@@ -265,6 +265,26 @@ impl QuantizationContext {
       self.ac_quant.get() as u32 * (if is_intra { 88 } else { 44 }) / 256;
   }
 
+  /// Round to the nearest level instead of using the biases from `update`. The
+  /// bias for the end of the block is kept.
+  ///
+  /// This is for blocks where `ContextWriter::optimize_coeffs` decides which
+  /// coefficients to lower.
+  #[must_use]
+  pub fn with_nearest_rounding(mut self) -> Self {
+    let offset = self.ac_quant.get() as u32 / 2;
+    self.ac_offset0 = offset;
+    self.ac_offset1 = offset;
+    self
+  }
+
+  /// Absolute value of a coefficient that is quantized to `level`.
+  #[inline]
+  pub fn dequantize_abs(&self, level: u32, is_dc: bool) -> i64 {
+    let quant = if is_dc { self.dc_quant } else { self.ac_quant };
+    (i64::from(level) * i64::from(quant.get())) >> self.log_tx_scale
+  }
+
   #[inline]
   pub fn quantize<T: Coefficient>(
     &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,

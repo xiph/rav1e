@@ -10,6 +10,7 @@
 use super::*;
 use crate::predict::PredictionMode;
 use crate::predict::PredictionMode::*;
+use crate::quantize::QuantizationContext;
 use crate::transform::TxType::*;
 use std::mem::MaybeUninit;
 
@@ -523,6 +524,45 @@ pub struct TXB_CTX {
   pub dc_sign_ctx: usize,
 }
 
+/// Cost of a symbol with a probability of `(i + 0.5) / 256`, in 1/512 bit.
+static PROB_COST: [u16; 256] = {
+  let mut table = [0; 256];
+  let mut i = 0;
+  while i < 256 {
+    // Compute `log2(2 * i + 1)` by repeated squaring.
+    let v = 2 * i as u64 + 1;
+    let int = v.ilog2();
+    let mut x = v << (31 - int);
+    let mut log = int as u16;
+    let mut bit = 0;
+    while bit < COST_BITS {
+      x = (x * x) >> 31;
+      let b = x >> 32;
+      x >>= b;
+      log = (log << 1) | b as u16;
+      bit += 1;
+    }
+    table[i] = (9 << COST_BITS) - log;
+    i += 1;
+  }
+  table
+};
+
+const COST_BITS: u32 = 9;
+/// Largest `lambda` that can't overflow the costs in `optimize_coeffs`.
+pub const MAX_COEFF_LAMBDA: i64 = 1 << 36;
+const COST_ONE_BIT: u32 = 1 << COST_BITS;
+
+/// Approximate cost of coding the symbol `s` using `cdf`, in 1/512 bit.
+#[inline(always)]
+fn symbol_cost(cdf: &[u16], s: usize) -> u32 {
+  // CDFs are stored as 32768 minus the cumulative probability, and the last
+  // element holds the adaptation counter instead of 0.
+  let high = if s > 0 { cdf[s - 1] } else { 32768 };
+  let low = if s + 1 < cdf.len() { cdf[s] } else { 0 };
+  u32::from(PROB_COST[usize::from((high - low).min(32767) >> 7)])
+}
+
 impl ContextWriter<'_> {
   /// # Panics
   ///
@@ -777,6 +817,230 @@ impl ContextWriter<'_> {
     (tx_size.sqr() as usize + tx_size.sqr_up() as usize + 1) >> 1
   }
 
+  /// Approximate cost of coding the part of `level` above the base levels,
+  /// in 1/512 bit.
+  #[inline]
+  fn coeff_range_cost(cdf: &[u16; BR_CDF_SIZE], level: u32) -> u32 {
+    if level <= NUM_BASE_LEVELS as u32 {
+      return 0;
+    }
+    let max_symbol = BR_CDF_SIZE - 1;
+    let range = level as usize - (1 + NUM_BASE_LEVELS);
+    if range >= COEFF_BASE_RANGE {
+      let golomb = (range - COEFF_BASE_RANGE + 1).ilog2();
+      (COEFF_BASE_RANGE / max_symbol) as u32 * symbol_cost(cdf, max_symbol)
+        + (2 * golomb + 1) * COST_ONE_BIT
+    } else {
+      let full = range / max_symbol;
+      full as u32 * symbol_cost(cdf, max_symbol)
+        + symbol_cost(cdf, range % max_symbol)
+    }
+  }
+
+  /// Approximate cost of coding the end of block position, in 1/512 bit.
+  fn eob_cost(
+    &self, eob: u16, tx_size: TxSize, tx_class: TxClass, txs_ctx: usize,
+    plane_type: usize,
+  ) -> u32 {
+    let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
+    let ctx = usize::from(tx_class != TX_CLASS_2D);
+    let cdf: &[u16] = match tx_size.area_log2() - 4 {
+      0 => &self.fc.eob_flag_cdf16[plane_type][ctx],
+      1 => &self.fc.eob_flag_cdf32[plane_type][ctx],
+      2 => &self.fc.eob_flag_cdf64[plane_type][ctx],
+      3 => &self.fc.eob_flag_cdf128[plane_type][ctx],
+      4 => &self.fc.eob_flag_cdf256[plane_type][ctx],
+      5 => &self.fc.eob_flag_cdf512[plane_type][ctx],
+      _ => &self.fc.eob_flag_cdf1024[plane_type][ctx],
+    };
+    let mut cost = symbol_cost(cdf, eob_pt as usize - 1);
+
+    let offset_bits = k_eob_offset_bits[eob_pt as usize];
+    if offset_bits > 0 {
+      let bit = (eob_extra >> (offset_bits - 1)) & 1;
+      let cdf =
+        &self.fc.eob_extra_cdf[txs_ctx][plane_type][eob_pt as usize - 3];
+      cost += symbol_cost(cdf, bit as usize)
+        + (offset_bits as u32 - 1) * COST_ONE_BIT;
+    }
+    cost
+  }
+
+  /// Lower or remove quantized coefficients where the bits saved are worth
+  /// more than the added distortion. Returns the new end of block position.
+  ///
+  /// Coefficients are visited in coding order. The contexts only depend on
+  /// coefficients that have been decided already, so each decision uses the
+  /// current probabilities without having to code the block. The effect on
+  /// the contexts of later coefficients is ignored.
+  ///
+  /// `lambda` is the cost of 1/512 bit, in units of 1/256 squared coefficient.
+  ///
+  /// # Panics
+  ///
+  /// - If `eob` is larger than the coded area of `tx_size`
+  pub fn optimize_coeffs<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T], eob: u16, tx_size: TxSize,
+    tx_type: TxType, plane_type: usize, txb_skip_ctx: usize,
+    qc: &QuantizationContext, lambda: i64,
+  ) -> u16 {
+    static ZERO_LEVELS: [u8; TX_PAD_2D] = [0; TX_PAD_2D];
+
+    let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+      [..usize::from(eob)];
+    let coded_tx_size = av1_get_coded_tx_size(tx_size);
+    let height = coded_tx_size.height();
+    let area = coded_tx_size.area();
+    let bhl = Self::get_txb_bhl(tx_size);
+    let tx_class = tx_type_to_class[tx_type as usize];
+    let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
+
+    let mut levels_buf = [0u8; TX_PAD_2D];
+    let levels: &mut [u8] =
+      &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
+    self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR);
+
+    let base_cdfs = &self.fc.coeff_base_cdf[txs_ctx][plane_type];
+    let base_eob_cdfs = &self.fc.coeff_base_eob_cdf[txs_ctx][plane_type];
+    let br_cdfs = &self.fc.coeff_br_cdf
+      [txs_ctx.min(TxSize::TX_32X32 as usize)][plane_type];
+
+    let distortion = |pos: usize, level: u32| -> i64 {
+      let coeff = i64::from(i32::cast_from(coeffs[pos])).abs();
+      let diff = coeff - qc.dequantize_abs(level, pos == 0);
+      (diff * diff) << 8
+    };
+    let rate = |cost: u32| i64::from(cost) * lambda;
+
+    let mut best_eob = scan.len();
+    // Cost of everything from the current coefficient to the end of the block
+    let mut total = 0;
+    // Distortion if all of these coefficients were zero
+    let mut zero_distortion = 0;
+    // Whether ending the block earlier can still be better
+    let mut can_end = true;
+
+    for (i, &pos) in scan.iter().enumerate().rev() {
+      let is_last = i + 1 == scan.len();
+      let pos = pos as usize;
+      let level = i32::cast_from(qcoeffs[pos]).unsigned_abs();
+      let coeff = i64::from(i32::cast_from(coeffs[pos])).abs();
+      // Lowering a level that was rounded down is almost never worth it
+      let try_lower = level > 0 && qc.dequantize_abs(level, pos == 0) > coeff;
+      if !can_end && !try_lower {
+        continue;
+      }
+
+      let padded_pos = pos + ((pos >> bhl) << TX_PAD_HOR_LOG2);
+      let dist_zero = distortion(pos, 0);
+      let mut best_level = level;
+
+      if !is_last {
+        let ctx = Self::get_nz_map_ctx(
+          levels, pos, bhl, area, i, false, tx_size, tx_class,
+        );
+        let base_cdf = &base_cdfs[ctx];
+        if level == 0 {
+          total += rate(symbol_cost(base_cdf, 0)) + dist_zero;
+          zero_distortion += dist_zero;
+          continue;
+        }
+
+        let br_cdf = &br_cdfs[if level > NUM_BASE_LEVELS as u32 {
+          Self::get_br_ctx(levels, pos, bhl, tx_class)
+        } else {
+          0
+        }];
+        let cost = |level: u32| {
+          let cost = symbol_cost(base_cdf, level.min(3) as usize);
+          if level == 0 {
+            rate(cost) + dist_zero
+          } else {
+            rate(cost + COST_ONE_BIT + Self::coeff_range_cost(br_cdf, level))
+              + distortion(pos, level)
+          }
+        };
+        let mut best = cost(level);
+        if try_lower {
+          let lower = cost(level - 1);
+          if lower < best {
+            best_level = level - 1;
+            best = lower;
+          }
+        }
+        total += best;
+      }
+
+      if can_end {
+        // Try ending the block here
+        let ctx = Self::get_nz_map_ctx(
+          levels, pos, bhl, area, i, true, tx_size, tx_class,
+        );
+        let base_cdf = &base_eob_cdfs[ctx];
+        let br_cdf = &br_cdfs[if level > NUM_BASE_LEVELS as u32 {
+          Self::get_br_ctx(&ZERO_LEVELS, pos, bhl, tx_class)
+        } else {
+          0
+        }];
+        let cost = |level: u32| {
+          rate(
+            symbol_cost(base_cdf, level.min(3) as usize - 1)
+              + COST_ONE_BIT
+              + Self::coeff_range_cost(br_cdf, level),
+          ) + distortion(pos, level)
+        };
+        let mut end_level = level;
+        let mut end_cost = cost(level);
+        if try_lower && level > 1 {
+          let lower = cost(level - 1);
+          if lower < end_cost {
+            end_level = level - 1;
+            end_cost = lower;
+          }
+        }
+        let eob = i as u16 + 1;
+        end_cost += zero_distortion
+          + rate(self.eob_cost(eob, tx_size, tx_class, txs_ctx, plane_type));
+        if is_last || end_cost < total {
+          for &pos in &scan[i + 1..best_eob] {
+            let pos = pos as usize;
+            qcoeffs[pos] = T::cast_from(0);
+            levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = 0;
+          }
+          best_eob = i + 1;
+          best_level = end_level;
+          total = end_cost;
+        }
+        zero_distortion += dist_zero;
+        // From here on, the cost of ending the block grows at least about as
+        // fast as the cost of keeping what has been coded
+        can_end = zero_distortion < total;
+      }
+
+      if best_level != level {
+        levels[padded_pos] = best_level.min(127) as u8;
+        let sign = i32::cast_from(qcoeffs[pos]).signum();
+        qcoeffs[pos] = T::cast_from(best_level as i32 * sign);
+      }
+    }
+
+    if !can_end {
+      return best_eob as u16;
+    }
+
+    // Try removing the whole block
+    let skip_cdf = &self.fc.txb_skip_cdf[txs_ctx][txb_skip_ctx];
+    if zero_distortion + rate(symbol_cost(skip_cdf, 1))
+      < total + rate(symbol_cost(skip_cdf, 0))
+    {
+      for &pos in &scan[..best_eob] {
+        qcoeffs[pos as usize] = T::cast_from(0);
+      }
+      best_eob = 0;
+    }
+    best_eob as u16
+  }
+
   pub fn txb_init_levels<T: Coefficient>(
     &self, coeffs: &[T], height: usize, levels: &mut [u8],
     levels_stride: usize,
@@ -982,5 +1246,83 @@ impl ContextWriter<'_> {
     }
 
     mag + 14
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use std::assert_eq;
+
+  #[test]
+  fn symbol_costs() {
+    // An even split costs one bit, up to the precision of the table
+    assert!(symbol_cost(&[16384, 0], 0).abs_diff(COST_ONE_BIT) < 8);
+    assert!(symbol_cost(&[16384, 0], 1).abs_diff(COST_ONE_BIT) < 8);
+    // The adaptation counter in the last element must be ignored
+    let cdf = [24576, 8192, 32];
+    assert!(symbol_cost(&cdf, 0).abs_diff(2 * COST_ONE_BIT) < 8);
+    assert!(symbol_cost(&cdf, 1).abs_diff(COST_ONE_BIT) < 8);
+    assert!(symbol_cost(&cdf, 2).abs_diff(2 * COST_ONE_BIT) < 8);
+    assert!(PROB_COST.windows(2).all(|w| w[0] > w[1]));
+  }
+
+  fn check_optimize_coeffs(tx_size: TxSize, tx_type: TxType, lambda: i64) {
+    let mut fc = CDFContext::new(100);
+    let mut blocks = FrameBlocks::new(16, 16);
+    let mut tile_blocks = blocks.as_tile_blocks_mut();
+    let cw = ContextWriter::new(&mut fc, BlockContext::new(&mut tile_blocks));
+    let mut qc = QuantizationContext::default();
+    qc.update(100, tx_size, false, 8, 0, 0);
+    let qc = qc.with_nearest_rounding();
+
+    let area = av1_get_coded_tx_size(tx_size).area();
+    let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+    // Pseudo-random coefficients that get smaller along the scan
+    let mut coeffs = vec![0i32; tx_size.area()];
+    let mut seed = 1u32;
+    for (i, &pos) in scan.iter().enumerate() {
+      seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+      let max = (20_000 / (i as i32 + 1)).max(150);
+      coeffs[pos as usize] = (seed >> 8) as i32 % (2 * max) - max;
+    }
+
+    let mut before = vec![0i32; area];
+    let eob = qc.quantize(&coeffs, &mut before, tx_size, tx_type);
+    let mut after = before.clone();
+    let new_eob = cw.optimize_coeffs(
+      &coeffs, &mut after, eob, tx_size, tx_type, 0, 0, &qc, lambda,
+    );
+
+    let last = scan.iter().rposition(|&pos| after[pos as usize] != 0);
+    assert_eq!(usize::from(new_eob), last.map_or(0, |i| i + 1));
+    for (&a, &b) in after.iter().zip(&before) {
+      assert!(a == 0 || (a.signum() == b.signum() && a.abs() <= b.abs()));
+    }
+    match lambda {
+      // Nearest rounding already has the lowest distortion
+      0 => assert_eq!(before, after),
+      // No coefficient is worth coding
+      MAX_COEFF_LAMBDA => assert_eq!(new_eob, 0),
+      // Small blocks may only have large coefficients, which aren't lowered
+      _ => assert!(before != after || area == 16),
+    }
+  }
+
+  #[test]
+  fn optimize_coeffs() {
+    for (tx_size, tx_type) in [
+      (TX_4X4, DCT_DCT),
+      (TX_8X8, V_DCT),
+      (TX_8X16, H_DCT),
+      (TX_16X16, IDTX),
+      (TX_32X32, DCT_DCT),
+      (TX_16X64, DCT_DCT),
+      (TX_64X64, DCT_DCT),
+    ] {
+      for lambda in [0, 1 << 11, MAX_COEFF_LAMBDA] {
+        check_optimize_coeffs(tx_size, tx_type, lambda);
+      }
+    }
   }
 }

@@ -1398,6 +1398,18 @@ fn get_qidx<T: Pixel>(
   qidx
 }
 
+/// Convert the frame's lambda to the units used by
+/// `ContextWriter::optimize_coeffs`.
+fn coeff_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, tx_size: TxSize, bias: DistortionScale,
+) -> i64 {
+  // Same scale as the transform domain distortion in `encode_tx_block`
+  let tx_dist_scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
+  // 1/256 squared coefficient per 1/512 bit
+  let scale = (1 << (tx_dist_scale_bits + 8)) as f64 / 512.0;
+  ((fi.lambda * scale / f64::from(bias)) as i64).min(MAX_COEFF_LAMBDA)
+}
+
 /// For a transform block,
 /// predict, transform, quantize, write coefficients to a bitstream,
 /// dequantize, inverse-transform.
@@ -1558,18 +1570,50 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  let code_coeffs = need_recon_pixel || rdo_type.needs_coeff_rate();
+  debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
+  debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
+  let frame_clipped_txw: usize =
+    (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
+      .min(tx_size.width());
+  let frame_clipped_txh: usize =
+    (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
+      .min(tx_size.height());
 
-  let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
-    debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
-    debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
-    let frame_clipped_txw: usize =
-      (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
-        .min(tx_size.width());
-    let frame_clipped_txh: usize =
-      (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
-        .min(tx_size.height());
+  let eob = if p == 0 && code_coeffs {
+    let qc = ts.qc.with_nearest_rounding();
+    let eob = qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+    if eob > 0 {
+      let txb_ctx = cw.bc.get_txb_ctx(
+        plane_bsize,
+        tx_size,
+        p,
+        tx_bo,
+        xdec,
+        ydec,
+        frame_clipped_txw,
+        frame_clipped_txh,
+      );
+      let bias = spatiotemporal_scale(fi, frame_bo, bsize) * fi.dist_scale[p];
+      cw.optimize_coeffs(
+        coeffs,
+        qcoeffs,
+        eob,
+        tx_size,
+        tx_type,
+        usize::from(p != 0),
+        txb_ctx.txb_skip_ctx,
+        &qc,
+        coeff_lambda(fi, tx_size, bias),
+      )
+    } else {
+      eob
+    }
+  } else {
+    ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type)
+  };
 
+  let has_coeff = if code_coeffs {
     cw.write_coeffs_lv_map(
       w,
       p,
