@@ -331,7 +331,8 @@ impl Sequence {
   }
 
   pub const fn get_relative_dist(&self, a: u32, b: u32) -> i32 {
-    let diff = a as i32 - b as i32;
+    // Only the lowest bits are used, so wrapping around is fine
+    let diff = a.wrapping_sub(b) as i32;
     let m = 1 << self.order_hint_bits_minus_1;
     (diff & (m - 1)) - (diff & m)
   }
@@ -567,6 +568,9 @@ pub struct SegmentationState {
 }
 
 impl SegmentationState {
+  /// # Panics
+  ///
+  /// - If `max_segment` is not a valid segment index.
   #[profiling::function]
   pub fn update_threshold(&mut self, base_q_idx: u8, bd: usize) {
     let base_ac_q = ac_q(base_q_idx, 0, bd).get() as u64;
@@ -3852,6 +3856,24 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn relative_dist_wraps_around() {
+    let sequence = Sequence::new(&EncoderConfig::default());
+    let period = 2 << sequence.order_hint_bits_minus_1;
+    for (a, b, dist) in [
+      (5, 3, 2),
+      (3, 5, -2),
+      (1, period - 1, 2),
+      (period - 1, 1, -2),
+      (1 << 31, 0, 0),
+      ((1 << 31) + 1, (1 << 31) - 1, 2),
+      (0, u32::MAX, 1),
+      (u32::MAX, 0, -1),
+    ] {
+      assert_eq!(sequence.get_relative_dist(a, b), dist, "{a} {b}");
+    }
+  }
 
   #[test]
   fn quarter_resolution_luma_padding() {

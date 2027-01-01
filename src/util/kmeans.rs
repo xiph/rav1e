@@ -8,6 +8,11 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 /// Find k-means for a sorted slice of integers that can be summed in `i64`.
+///
+/// # Panics
+///
+/// - If `data` is empty.
+/// - If `K` is less than 2.
 pub fn kmeans<T, const K: usize>(data: &[T]) -> [T; K]
 where
   T: Copy,
@@ -17,6 +22,10 @@ where
   i64: TryInto<T>,
   <i64 as std::convert::TryInto<T>>::Error: std::fmt::Debug,
 {
+  // The unchecked accesses below rely on this
+  assert!(!data.is_empty());
+  assert!(K >= 2);
+
   let mut low = [0; K];
   for (i, val) in low.iter_mut().enumerate() {
     *val = (i * (data.len() - 1)) / (K - 1);
@@ -119,5 +128,11 @@ mod test {
     data.sort_unstable();
     let centroids = kmeans(&data);
     assert_eq!(centroids, [2, 11, 21, 31]);
+  }
+
+  #[test]
+  #[should_panic = "!data.is_empty()"]
+  fn empty_data() {
+    kmeans::<i16, 4>(&[]);
   }
 }

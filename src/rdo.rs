@@ -575,6 +575,9 @@ impl DistortionScale {
   /// Maximum internal value
   const MAX: u64 = (1 << Self::BITS) - 1;
 
+  /// # Panics
+  ///
+  /// - If `den` is zero.
   #[inline]
   pub const fn new(num: u64, den: u64) -> Self {
     let raw = (num << Self::SHIFT).saturating_add(den / 2) / den;
@@ -582,6 +585,9 @@ impl DistortionScale {
     Self((mask * raw + (1 - mask) * Self::MAX) as u32)
   }
 
+  /// # Panics
+  ///
+  /// - If `slice` is empty.
   pub fn inv_mean(slice: &[Self]) -> Self {
     use crate::util::{bexp64, blog32_q11};
     let sum = slice.iter().map(|&s| blog32_q11(s.0) as i64).sum::<i64>();
