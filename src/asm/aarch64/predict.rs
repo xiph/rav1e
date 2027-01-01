@@ -464,7 +464,7 @@ unsafe fn ipred_z3<T: Pixel>(
       ipred_z1_filter_edge(out, w + h, tmp, h + w.min(h), strength);
       w + h - 1
     } else {
-      let n = w + w.min(h);
+      let n = h + w.min(h);
       ipred_reverse(out, src, n);
       n - 1
     }
@@ -695,6 +695,72 @@ pub(crate) fn pred_cfl_ac<T: Pixel, const XDEC: usize, const YDEC: usize>(
           (1, 0) => rav1e_ipred_cfl_ac_422_16bpc_neon,
           _ => rav1e_ipred_cfl_ac_420_16bpc_neon,
         })(ac_ptr, luma_ptr, stride, w_pad, h_pad, w, h)
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::frame::{AsRegion, Plane};
+  use crate::partition::IntraEdge;
+  use crate::transform::TxSize::*;
+  use crate::util::Aligned;
+
+  #[test]
+  fn directional_matches_rust_hbd() {
+    let bit_depth = 10;
+    for tx_size in [
+      TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_64X64, TX_4X8, TX_8X4, TX_8X16,
+      TX_16X8, TX_16X32, TX_32X16, TX_32X64, TX_64X32, TX_4X16, TX_16X4,
+      TX_8X32, TX_32X8, TX_16X64, TX_64X16,
+    ] {
+      let (w, h) = (tx_size.width(), tx_size.height());
+      // `get_intra_edges` repeats the last pixel that is available
+      let available_left = h + w.min(h);
+      let available_above = w + w.min(h);
+      let edge_buf = Aligned::from_fn(|i| {
+        let top_left = 2 * MAX_TX_SIZE;
+        let i = i.clamp(top_left - available_left, top_left + available_above);
+        (i * i * 37 % 1024) as u16
+      });
+      let edge_buf = IntraEdge::mock(&edge_buf);
+
+      for (mode, base_angle) in [
+        (PredictionMode::D45_PRED, 45),
+        (PredictionMode::D67_PRED, 67),
+        (PredictionMode::V_PRED, 90),
+        (PredictionMode::D113_PRED, 113),
+        (PredictionMode::D135_PRED, 135),
+        (PredictionMode::D157_PRED, 157),
+        (PredictionMode::H_PRED, 180),
+        (PredictionMode::D203_PRED, 203),
+      ] {
+        for angle in (base_angle - 9..=base_angle + 9).step_by(3) {
+          let [expected, actual] =
+            [CpuFeatureLevel::RUST, CpuFeatureLevel::NEON].map(|cpu| {
+              let mut plane = Plane::<u16>::new(w, h, 0, 0, 0, 0);
+              dispatch_predict_intra(
+                mode,
+                PredictionVariant::BOTH,
+                &mut plane.as_region_mut(),
+                tx_size,
+                bit_depth,
+                &[],
+                angle,
+                Some(IntraEdgeFilterParameters::new(0, None, None)),
+                &edge_buf,
+                cpu,
+              );
+              let region = plane.as_region();
+              region
+                .rows_iter()
+                .flat_map(|row| row[..w].to_vec())
+                .collect::<Vec<_>>()
+            });
+          assert!(expected == actual, "{tx_size:?}, angle {angle}");
+        }
       }
     }
   }
