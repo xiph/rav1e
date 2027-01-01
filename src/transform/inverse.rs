@@ -147,6 +147,9 @@ pub fn av1_iadst4(input: &[i32], output: &mut [i32], _range: usize) {
   output[3] = round_shift(x3, bit);
 }
 
+/// # Panics
+///
+/// - If `input` or `output` have fewer than 4 items.
 pub fn av1_iidentity4(input: &[i32], output: &mut [i32], _range: usize) {
   output[..4]
     .iter_mut()
@@ -296,6 +299,9 @@ pub fn av1_iadst8(input: &[i32], output: &mut [i32], range: usize) {
   output[7] = -stg6[1];
 }
 
+/// # Panics
+///
+/// - If `input` or `output` have fewer than 8 items.
 pub fn av1_iidentity8(input: &[i32], output: &mut [i32], _range: usize) {
   output[..8]
     .iter_mut()

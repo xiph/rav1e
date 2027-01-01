@@ -238,6 +238,9 @@ impl TxSize {
     }
   }
 
+  /// # Panics
+  ///
+  /// - If there is no transform size with these dimensions.
   #[inline]
   pub fn by_dims(w: usize, h: usize) -> TxSize {
     match (w, h) {

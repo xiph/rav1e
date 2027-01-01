@@ -7,6 +7,10 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
+/// # Panics
+///
+/// - If `CDF_LEN` is not larger than `VARS`.
+/// - If any of `vars` is larger than 32768.
 pub const fn cdf<const VARS: usize, const CDF_LEN: usize>(
   vars: [u16; VARS],
 ) -> [u16; CDF_LEN] {
