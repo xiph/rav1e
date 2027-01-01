@@ -19,6 +19,7 @@ use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use rayon::iter::*;
 
 use crate::activity::*;
+use crate::api::internal::InterConfig;
 use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
@@ -188,6 +189,7 @@ pub struct Sequence {
   pub operating_points_cnt_minus_1: usize,
   pub operating_point_idc: [u16; MAX_NUM_OPERATING_POINTS],
   pub display_model_info_present_flag: bool,
+  pub initial_display_delay_minus_1: u8,
   pub decoder_model_info_present_flag: bool,
   pub level_idx: [u8; MAX_NUM_OPERATING_POINTS],
   /// `seq_tier` in the spec. One bit: 0 or 1.
@@ -203,6 +205,9 @@ impl Sequence {
   ///
   /// Panics if the resulting tile sizes would be too large.
   pub fn new(config: &EncoderConfig) -> Sequence {
+    let initial_display_delay_minus_1 =
+      (InterConfig::new(config).initial_display_delay() - 1) as u8;
+
     let width_bits = 32 - (config.width as u32).leading_zeros();
     let height_bits = 32 - (config.height as u32).leading_zeros();
     assert!(width_bits <= 16);
@@ -316,7 +321,8 @@ impl Sequence {
       enable_delayed_loopfilter_rdo: true,
       operating_points_cnt_minus_1: 0,
       operating_point_idc,
-      display_model_info_present_flag: false,
+      display_model_info_present_flag: !config.still_picture,
+      initial_display_delay_minus_1,
       decoder_model_info_present_flag: false,
       level_idx,
       tier,
